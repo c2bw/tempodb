@@ -1,0 +1,12 @@
+/_build/
+/deps/
+/doc/
+/cover/
+/tmp/
+erl_crash.dump
+*.ez
+/tempo_db-*.tar
+/bench/tmp/
+/bench/compare/_build/
+/bench/compare/deps/
+/bench/compare/tmp/

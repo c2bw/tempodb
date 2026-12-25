@@ -1,0 +1,67 @@
+defmodule TempoDB.MixProject do
+  use Mix.Project
+
+  @version "0.1.0"
+  @source_url "https://github.com/c2bw/tempodb"
+
+  def project do
+    [
+      app: :tempo_db,
+      version: @version,
+      elixir: "~> 1.17",
+      elixirc_paths: elixirc_paths(Mix.env()),
+      start_permanent: Mix.env() == :prod,
+      test_ignore_filters: [~r|test/support/|],
+      name: "TempoDB",
+      description:
+        "An embedded, crash-safe time-series database that stores data as Vortex files",
+      source_url: @source_url,
+      package: package(),
+      docs: docs(),
+      deps: deps()
+    ]
+  end
+
+  def application do
+    [mod: {TempoDB.Application, []}, extra_applications: [:logger, :crypto]]
+  end
+
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_env), do: ["lib"]
+
+  defp deps do
+    [
+      {:vortex, "~> 0.1.7"},
+      {:downsampler, "~> 0.2.1"},
+      {:telemetry, "~> 1.3"},
+      {:ex_doc, "~> 0.40", only: :dev, runtime: false},
+      {:stream_data, "~> 1.4", only: :test}
+    ]
+  end
+
+  defp package do
+    [
+      licenses: ["MIT"],
+      links: %{"GitHub" => @source_url},
+      files: ~w(lib mix.exs .formatter.exs README.md CHANGELOG.md LICENSE
+           docs/architecture.md docs/compatibility.md docs/storage-format.md
+           docs/troubleshooting.md)
+    ]
+  end
+
+  defp docs do
+    [
+      main: "readme",
+      source_ref: "v#{@version}",
+      extras: [
+        "README.md",
+        "docs/architecture.md",
+        "docs/compatibility.md",
+        "docs/storage-format.md",
+        "docs/troubleshooting.md",
+        "CHANGELOG.md",
+        "LICENSE"
+      ]
+    ]
+  end
+end

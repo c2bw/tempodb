@@ -1,0 +1,46 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {elixir: "1.17", otp: "27"}
+          - {elixir: "1.20", otp: "29", checks: true}
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: ${{ matrix.elixir }}
+          otp-version: ${{ matrix.otp }}
+      - run: sudo apt-get install -y strace
+      - name: Environment
+        run: |
+          uname -a; df -hT .; flock --version
+          mix local.hex --force && mix local.rebar --force
+          mix deps.get --check-locked
+          grep '"vortex"' mix.lock | cut -c1-120
+      - run: mix compile --warnings-as-errors
+      # The spikes come first: the rest rests on them.
+      - run: mix test test/spikes
+      - run: mix test
+      - if: matrix.checks
+        run: mix format --check-formatted
+      - if: matrix.checks
+        run: MIX_ENV=dev mix do deps.get + docs --warnings-as-errors
+      - if: matrix.checks
+        run: scripts/consumer.sh
+      - if: matrix.checks
+        name: Benchmark smoke, one host and one day
+        run: |
+          MIX_ENV=prod mix run bench/baseline.exs --hosts 1 --days 1
+          MIX_ENV=prod mix run bench/index.exs --days 5 --points 1000

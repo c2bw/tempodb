@@ -1,0 +1,280 @@
+defmodule TempoDB.Reader do
+  @moduledoc false
+  # Runs queries in the calling process, over a snapshot that the coordinator lends to it.
+
+  alias TempoDB.{
+    Aggregate,
+    Client,
+    Columns,
+    Downsample,
+    Export,
+    Merge,
+    Plan,
+    Query,
+    Rollup,
+    Schema,
+    Segment,
+    Snapshot
+  }
+
+  alias TempoDB.Telemetry
+
+  @doc "Runs a query to its end. Returns `{:ok, result, stats}`."
+  def all(server, %Query{} = query) do
+    with {:ok, context} <- Client.context(server),
+         {:ok, plan} <- Plan.new(query, context.options),
+         do: run(context, plan, &rows/3)
+  end
+
+  def all(server, measurement, opts) do
+    with {:ok, context} <- Client.context(server),
+         {:ok, plan} <- Plan.new(measurement, opts, context.options),
+         do: run(context, plan, &rows/3)
+  end
+
+  @doc "Finds the last point. Returns `{:ok, point | nil, stats}`."
+  def latest(server, measurement, opts) do
+    with {:ok, context} <- Client.context(server),
+         {:ok, plan} <- Plan.new(measurement, opts, context.options, [:range, :tags, :select]),
+         {:ok, points, stats} <- run(context, %{plan | order: :desc, limit: 1}, &rows/3, :latest),
+         do: {:ok, List.first(points), stats}
+  end
+
+  @doc "Finds points and returns them as columns. Returns `{:ok, columns, stats}`."
+  def columns(server, measurement, opts) do
+    with {:ok, context} <- Client.context(server),
+         {:ok, plan} <-
+           Plan.new(measurement, opts, context.options, [:range, :tags, :select, :order, :limit]),
+         do: run(context, plan, &Columns.run/3, :columns)
+  end
+
+  @doc "Writes points to a file. Returns `{:ok, summary, stats}`."
+  def export(server, measurement, path, opts) do
+    with {:ok, context} <- Client.context(server),
+         {:ok, plan} <- Plan.new(measurement, opts, context.options, [:range, :tags, :select]),
+         {:ok, path} <- Export.destination(context.options.path, path),
+         do: run(context, plan, &Export.run(&1, &2, &3, path), :export)
+  end
+
+  defp run(context, plan, fun, kind \\ nil) do
+    started = System.monotonic_time()
+
+    context
+    |> Snapshot.with_lease({:snapshot, plan}, fn snapshot ->
+      with {:ok, view} <- Plan.resolve(plan, snapshot.schema),
+           {:ok, result} <- snapshot |> fun.(plan, view) |> Snapshot.explain(snapshot) do
+        stats =
+          snapshot
+          |> Snapshot.counters()
+          |> Map.merge(%{
+            rows_returned: count(result, plan),
+            segments_considered: snapshot.considered,
+            segments_pruned: snapshot.considered - length(snapshot.segments)
+          })
+
+        {:ok, result, stats}
+      end
+    end)
+    |> report(context, plan, started, kind || kind(plan))
+  end
+
+  defp kind(%{downsample: nil, aggregates: nil}), do: :points
+  defp kind(%{downsample: nil}), do: :aggregate
+  defp kind(_), do: :downsample
+
+  defp count(segments, %{segments?: true}), do: segments |> Enum.map(&length/1) |> Enum.sum()
+  defp count(%{timestamps: times}, _), do: length(times)
+  defp count(%{points: count}, _), do: count
+  defp count(rows, _), do: length(rows)
+
+  defp report(result, context, plan, started, kind) do
+    stats = if elem(result, 0) == :ok, do: elem(result, 2), else: %{}
+    {rollup, stats} = Map.pop(stats, :rollup)
+    measurements = Map.put(stats, :duration, Telemetry.since(started))
+    about = %{measurement: plan.measurement, kind: kind, rollup: rollup}
+
+    Telemetry.emit(
+      context.options,
+      [:query, :stop],
+      measurements,
+      Map.put(about, :result, Telemetry.result(result))
+    )
+
+    result
+  end
+
+  defp rows(snapshot, %{downsample: algorithm} = plan, view) when algorithm != nil do
+    with {:ok, segments} <- Downsample.run(snapshot, plan, view) do
+      segments =
+        if plan.order == :desc,
+          do: Enum.reduce(segments, [], &[Enum.reverse(&1) | &2]),
+          else: segments
+
+      {:ok, if(plan.segments?, do: segments, else: Enum.concat(segments))}
+    end
+  end
+
+  defp rows(snapshot, %{aggregates: nil} = plan, view) do
+    plan = Plan.after_floor(plan, snapshot.floor)
+
+    merge =
+      Merge.new(snapshot, snapshot.segments, Plan.filter(plan), view, plan.order, plan.limit)
+
+    collect(merge, plan, snapshot.options, {[], 0, 0, Schema.points(view)})
+  end
+
+  defp rows(snapshot, plan, view), do: Aggregate.run(snapshot, plan, view)
+
+  defp collect(merge, plan, options, acc) do
+    case Merge.next(merge) do
+      {:ok, rows, merge} ->
+        case add(rows, options, plan.limit, acc) do
+          {:cont, acc} -> collect(merge, plan, options, acc)
+          {:halt, result} -> result
+        end
+
+      :done ->
+        {:ok, Enum.reverse(elem(acc, 0))}
+
+      error ->
+        error
+    end
+  end
+
+  defp add([], _, _, acc), do: {:cont, acc}
+
+  defp add([row | rows], options, limit, {points, count, bytes, known}) do
+    bytes = bytes + Schema.row_bytes(row)
+
+    cond do
+      limit == nil and count == options.max_result_points ->
+        {:halt, too_large(:max_result_points, options)}
+
+      bytes > options.max_result_bytes ->
+        {:halt, too_large(:max_result_bytes, options)}
+
+      true ->
+        {point, known} = Schema.point(row, known)
+        points = [point | points]
+
+        if count + 1 == limit,
+          do: {:halt, {:ok, Enum.reverse(points)}},
+          else: add(rows, options, limit, {points, count + 1, bytes, known})
+    end
+  end
+
+  defp too_large(option, options),
+    do: {:error, {:result_too_large, %{option: option, limit: Map.fetch!(options, option)}}}
+
+  @doc "Runs a query step by step, see `TempoDB.stream/2`."
+  def stream(query, server) do
+    Stream.resource(fn -> start(query, server) end, &step/1, fn state ->
+      report_stream(state)
+      Snapshot.release(state.snapshot)
+    end)
+  end
+
+  defp report_stream(%{context: context, snapshot: snapshot} = state) do
+    stats =
+      snapshot
+      |> Snapshot.counters()
+      |> Map.merge(%{
+        rows_returned: state.returned,
+        segments_considered: snapshot.considered,
+        segments_pruned: snapshot.considered - length(snapshot.segments)
+      })
+
+    {failure, stats} = Map.pop(stats, :failure)
+    report(failure || {:ok, nil, stats}, context, state.plan, state.started, :stream)
+  end
+
+  defp start(query, server) do
+    started = System.monotonic_time()
+
+    with {:ok, context} <- Client.context(server),
+         {:ok, plan} <- Plan.new(query, context.options),
+         {:ok, snapshot} <- Snapshot.take(context, {:snapshot, plan}) do
+      state = %{context: context, plan: plan, snapshot: snapshot, started: started, returned: 0}
+
+      try do
+        case Plan.resolve(plan, snapshot.schema) do
+          {:ok, view} when plan.aggregates == nil and plan.downsample == nil ->
+            filter = plan |> Plan.after_floor(snapshot.floor) |> Plan.filter()
+            merge = Merge.new(snapshot, snapshot.segments, filter, view, plan.order, plan.limit)
+            Map.merge(state, %{known: Schema.points(view), left: plan.limit, merge: merge})
+
+          {:ok, view} ->
+            rows = snapshot |> rows(plan, view) |> Snapshot.explain(snapshot) |> ok!()
+            Map.put(state, :ready, rows)
+
+          error ->
+            ok!(error)
+        end
+      catch
+        kind, reason ->
+          Snapshot.release(snapshot)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+    else
+      error -> ok!(error)
+    end
+  end
+
+  defp step(%{left: 0} = state), do: {:halt, state}
+
+  defp step(%{merge: merge} = state) do
+    case Merge.next(merge) do
+      {:ok, rows, merge} ->
+        rows = if state.left, do: Enum.take(rows, state.left), else: rows
+        left = state.left && state.left - length(rows)
+        {points, known} = Enum.map_reduce(rows, state.known, &Schema.point/2)
+        returned = state.returned + length(rows)
+        {points, %{state | merge: merge, left: left, returned: returned, known: known}}
+
+      :done ->
+        {:halt, state}
+
+      error ->
+        error = Snapshot.explain(error, state.snapshot)
+        Snapshot.note(state.snapshot, :failure, error)
+        ok!(error)
+    end
+  end
+
+  defp step(%{ready: []} = state), do: {:halt, state}
+
+  defp step(%{ready: rows} = state),
+    do: {rows, %{state | ready: [], returned: count(rows, state.plan)}}
+
+  defp ok!({:ok, value}), do: value
+  defp ok!({:error, reason}), do: raise(TempoDB.Error, reason: reason)
+
+  @doc "Checks every segment against the manifest."
+  def verify(server) do
+    with {:ok, context} <- Client.context(server) do
+      Snapshot.with_lease(context, :verify, fn snapshot ->
+        empty = %{segments: 0, points: 0, rollup_files: 0}
+
+        Enum.reduce_while(snapshot.segments, {:ok, empty}, fn s, {:ok, sum} ->
+          schema = Map.fetch!(snapshot.schemas, {s.measurement_id, s.schema_version})
+          raw? = s.rollup_id == 0
+
+          case Segment.check_fully(
+                 snapshot.root,
+                 s,
+                 if(raw?, do: schema, else: Rollup.schema(schema))
+               ) do
+            :ok when raw? ->
+              {:cont, {:ok, %{sum | segments: sum.segments + 1, points: sum.points + s.rows}}}
+
+            :ok ->
+              {:cont, {:ok, %{sum | rollup_files: sum.rollup_files + 1}}}
+
+            error ->
+              {:halt, error}
+          end
+        end)
+      end)
+    end
+  end
+end
