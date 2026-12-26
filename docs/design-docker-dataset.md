@@ -211,11 +211,9 @@ The dataset must support these, which the next project will measure:
 - Memory is moved by an amount and not multiplied, so that its small steps keep their size. For each block it moves by up to
   10% of the range that the container has anyway, so that flat memory stays flat.
 - Containers of a node have places within about a second of each other, as in the recording.
+- The trace stays private, as the owner decided. The 14 days made from it are for others.
 
 ## Open
 
-- **Publishing the trace.** Without it nobody else can make the same dataset. It has no names, but the
-  sizes and patterns of use are those of real systems. It stays in `bench/tmp/` until the owner says
-  otherwise.
 - **A longer recording.** With 48 hours or more, the daily rhythm could come from data and not from a
   scenario, and the check would be stronger. The generator takes any length, so this can come later.

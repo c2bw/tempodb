@@ -38,8 +38,9 @@ defmodule Dataset.Writer do
   defp write_days(trace, settings, dir, about) do
     fleet = Fleet.new(trace, settings)
     duck = table(Duck.open())
-    # Shared by all processes without copies.
-    :persistent_term.put(__MODULE__, {settings, trace})
+    # Shared by all processes without copies. Two datasets can be written at the same time.
+    shared = {__MODULE__, make_ref()}
+    :persistent_term.put(shared, {settings, trace})
     states = Enum.map(fleet, &{&1, Generator.start(settings, &1)})
     days = Enum.chunk_every(0..(settings.rounds - 1), @day)
     hash = :crypto.hash_init(:sha256)
@@ -48,13 +49,15 @@ defmodule Dataset.Writer do
       days
       |> Enum.with_index(1)
       |> Enum.map_reduce({states, hash}, fn {rounds, day}, {states, hash} ->
-        {states, hash} = generate(duck, states, List.first(rounds)..List.last(rounds), hash)
+        {states, hash} =
+          generate(duck, shared, states, List.first(rounds)..List.last(rounds), hash)
+
         # Late samples of the last day have no other file to go to.
         to = if day < length(days), do: settings.start + day * @day_us
         {copy(duck, dir, day, to), {states, hash}}
       end)
 
-    :persistent_term.erase(__MODULE__)
+    :persistent_term.erase(shared)
     Duck.close(duck)
 
     settings
@@ -71,11 +74,11 @@ defmodule Dataset.Writer do
     })
   end
 
-  defp generate(duck, states, rounds, hash) do
+  defp generate(duck, shared, states, rounds, hash) do
     states
     |> Task.async_stream(
       fn {container, state} ->
-        {settings, trace} = :persistent_term.get(__MODULE__)
+        {settings, trace} = :persistent_term.get(shared)
         {rows, state} = Generator.rows(settings, trace, container, state, rounds)
         {rows, {container, state}, digest(rows)}
       end,

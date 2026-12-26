@@ -3,14 +3,17 @@
 200 containers, a sample every 10 seconds, 14 days, 12 fields. It is made from 17 hours of a real recording, and
 [the design](design-docker-dataset.md) says why and how. The code is in `bench/docker`.
 
+The trace that it is made from is private. The dataset itself is what others need to repeat the
+[comparison](comparison-docker.md). With the trace, these make and check it:
+
     cd bench/docker && mix deps.get
-    MIX_ENV=prod mix run trace.exs <closed database> ../tmp/docker/trace.parquet          # once
+    MIX_ENV=prod mix run trace.exs <closed database> ../tmp/docker/trace.parquet
     MIX_ENV=prod mix run generate.exs ../tmp/docker/trace.parquet ../tmp/docker/plain-14d
     MIX_ENV=prod mix run generate.exs ../tmp/docker/trace.parquet ../tmp/docker/eventful-14d --variant eventful
-    MIX_ENV=prod mix run check.exs ../tmp/docker/trace.parquet                            # about a minute
-    mix test
+    MIX_ENV=prod mix run check.exs ../tmp/docker/trace.parquet                   # about a minute
+    mix test                                                                     # needs no trace
 
-The trace is not published, so nobody else can make this dataset yet.
+The dataset has no real names, IDs or dates. It does have the memory and number of processors of the 8 real nodes.
 
 ## Files
 
@@ -25,10 +28,10 @@ from 0 in `eventful`, and never do in `plain`.
 
 As made on 2026-12-26 with the default seed, each in a little over two minutes and with 1.6 GB of memory:
 
-| | Rows | Size | Hash of the rows begins with |
+| | Rows | Size | Hash of the rows |
 | --- | --- | --- | --- |
-| `plain` | 24,192,000 | 613 MB | `4f4d6aba781e` |
-| `eventful` | 24,181,926 | 627 MB | `e7fdd73bcfd7` |
+| `plain` | 24,192,000 | 613 MB | `4f4d6aba781e419f88c315f1315fe87d55681e194779a37c310d05c58b5a6e47` |
+| `eventful` | 24,181,926 | 627 MB | `e7fdd73bcfd72f47c0d2158f7aa88bd5121df360edc846c93c697369bebf24c6` |
 
 In `eventful`, counters start again 734 times, 316 of them with a new ID. Throttling shows in 10 containers.
 
