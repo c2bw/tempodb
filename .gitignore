@@ -10,3 +10,6 @@ erl_crash.dump
 /bench/compare/_build/
 /bench/compare/deps/
 /bench/compare/tmp/
+/bench/docker/_build/
+/bench/docker/deps/
+/bench/docker/tmp/
