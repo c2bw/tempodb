@@ -3,8 +3,15 @@
 200 containers, a sample every 10 seconds, 14 days, 12 fields. It is made from 17 hours of a real recording, and
 [the design](design-docker-dataset.md) says why and how. The code is in `bench/docker`.
 
-The trace that it is made from is private. The dataset itself is what others need to repeat the
-[comparison](comparison-docker.md). With the trace, these make and check it:
+It can be downloaded from the [release `docker-dataset-v1`](https://github.com/c2bw/tempodb/releases/tag/docker-dataset-v1),
+which is what others need to repeat the [comparison](comparison-docker.md):
+
+    mkdir -p bench/tmp/docker && cd bench/tmp/docker
+    url=https://github.com/c2bw/tempodb/releases/download/docker-dataset-v1
+    curl -LO $url/SHA256SUMS -LO $url/docker-plain-14d.tar -LO $url/docker-eventful-14d.tar
+    sha256sum -c SHA256SUMS && tar -xf docker-plain-14d.tar && tar -xf docker-eventful-14d.tar
+
+The trace that it is made from is private. With it, these make and check the dataset:
 
     cd bench/docker && mix deps.get
     MIX_ENV=prod mix run trace.exs <closed database> ../tmp/docker/trace.parquet

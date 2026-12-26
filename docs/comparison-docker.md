@@ -25,24 +25,30 @@ synced commits, checked answers, prepared statements and warm reads.
 SQLite and Postgres have the tags in a table of their own, as one would do there. With the ID of 64 characters in each
 row they would be larger.
 
-## Why a short graph of one container is not faster
+## Where the time of one container goes
 
-Measured apart, with 2 days in 4 files, medians of 21:
+**The machine may not have been idle** during the run below. Benchmarks of another project were found running on it
+later the same day, and an earlier version of this section had times from then that were two to five times too high. Its
+conclusion, that a minute costs as much as an hour, was wrong. The run should be repeated on a quiet machine.
 
-| | |
-| --- | --- |
-| One minute of one container | 18 ms |
-| One hour of the same | 13 to 36 ms, by time of day and run |
-| Mean of one hour, one container | 11.2 ms |
-| Mean of one hour, all containers | 11.2 ms |
-| Vortex alone, one hour of one container: time and CPU | 7.3 ms |
-| Vortex alone, the same with the sequence and all three tags | 14.0 ms |
+Measured since, on one day of `plain`, with the old and new code in turns, three times each. Medians in ms, from the
+lowest to the highest of the three:
 
-- **There is a floor that does not depend on how much is asked for.** A minute costs about as much as an hour, and the
-  mean of one container as much as that of all.
-- **It is not mainly the number of containers.** With 200 in place of 50, the same graphs took 1.2 to 1.5 times as long.
-- **Reading the sequence and the tags doubles the time in Vortex**, though the query has already fixed the container.
-- What else happens between Vortex and the result was not measured.
+| One container | Before | With a scan of only the rows in the range |
+| --- | --- | --- |
+| 1 minute | 3.3 to 4.4 | 3.3 to 3.5 |
+| 1 hour, at 03:00 | 9.0 to 9.6 | 7.0 to 7.8 |
+| 1 hour, at 15:00 | 11.9 to 13.2 | 11.6 to 12.5 |
+| 6 hours | 15.6 to 16.7 | 13.4 to 13.6 |
+| Mean by minute, 24 hours | 23.5 to 25.8 | 23.4 to 24.2 |
+
+- **Scans now start and end at the rows of the range**, which TempoDB knew but did not use for more than 16,384 rows. In
+  Vortex alone, an hour went from 6.4 to 4.3 ms. Aggregates gained nothing from it and are as before.
+- **15:00 is slower because two files have it.** The two files of that day overlap from 06:22 to 19:06. Merging
+  chooses files by their size and not by their time, so it joins some that are not next to each other. This is not changed
+  yet.
+- **It is not mainly the number of containers.** With 200 in place of 50, the same graphs took 1.2 to 1.5 times as long, in one
+  run on the busy machine.
 
 ## Results
 
