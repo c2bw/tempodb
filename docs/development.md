@@ -65,7 +65,8 @@ log is kept. The test is "a flush right after recovery keeps the empty log that 
   and newer points always add up, so nothing has to be marked and no mark can get lost.
 - **Summaries of a month share a table** once their days are over. A chart of 30 days reads 3 or 4 tables in place of 30.
   Expired summaries can stay on disk for up to a month longer in return. Queries do not return them.
-- **Rollups are not for counters.** `:increase` reads points, and has no data after they expire.
+- **Rollups have increases of counters** as the first value, the last value and the rise between them. This doubled what a
+  rollup needs on disk, from 9% to 17% of the points for windows of 5 minutes and samples every 10 seconds.
 - **Points wait for rollups before they are deleted**, so a rollup that fails holds back expiry.
 - **Tag values are in the manifest** and not in optional files. A damaged set is a damaged manifest, and
   a missing one means that the file is read.

@@ -37,9 +37,13 @@ defmodule TempoDB.Aggregate do
 
     cond do
       :increase in stats ->
-        snapshot
-        |> Merge.new(snapshot.segments, visible, view)
-        |> fold_merge(%{}, fold(plan, view, stats, max))
+        rollup = Rollup.choose(snapshot.rollups, plan, view)
+
+        with :unknown <- increases(snapshot, rollup, plan, view, stats, max, visible) do
+          snapshot
+          |> Merge.new(snapshot.segments, visible, view)
+          |> fold_merge(%{}, fold(plan, view, stats, max))
+        end
 
       rollup = Rollup.choose(snapshot.rollups, plan, view) ->
         Snapshot.note(snapshot, :rollup, rollup.window)
@@ -49,6 +53,116 @@ defmodule TempoDB.Aggregate do
         sum_up(snapshot, [{snapshot.segments, visible}], plan, view, stats, max, [visible])
     end
   end
+
+  # Increases follow the points in their order. So whole windows come from the rollup up to the first point that it does
+  # not have yet, and from there on all come from the points. Those are still there: a file stays as long as
+  # an older point waits to be summed up. `:unknown` if the rollup does not know the increase of a window.
+  defp increases(_, nil, _, _, _, _, _), do: :unknown
+
+  defp increases(snapshot, rollup, plan, view, stats, max, visible) do
+    %{window: window, floor: floor} = rollup
+    index = Map.get(snapshot, :rollup_index) || Rollup.index(snapshot.rollup_files)
+    low = Rollup.round_up(Kernel.max(plan.from, floor), window)
+    high = Rollup.round_down(plan.to, window)
+    summed = min(high, Rollup.round_down(first_newer(snapshot, rollup, index, low, high), window))
+
+    points = &Merge.new(snapshot, snapshot.segments, Map.merge(visible, &1), view)
+    fold = fold(plan, view, stats, max)
+
+    tables =
+      index
+      |> Rollup.tables([rollup])
+      |> Enum.filter(&(&1.max_ts >= low and &1.min_ts < summed))
+      |> Enum.reject(&Snapshot.excludes?(snapshot, &1, plan.tags))
+
+    names = view.fields |> Enum.map(&elem(&1, 0)) |> Rollup.ordered()
+    rows = Plan.view(Rollup.schema(snapshot.schema), Enum.map(view.tags, &elem(&1, 0)), names)
+    filter = %{visible | from: low, to: summed}
+
+    with {:ok, parts} <- fold_merge(points.(%{to: min(visible.to, low)}), %{}, fold),
+         {:ok, parts} <-
+           %{snapshot | tables: []}
+           |> Merge.new(tables, filter, rows)
+           |> fold_merge(parts, fold_summed(plan, view, stats, max)),
+         {:ok, parts} <- fold_merge(points.(%{from: summed, to: high}), parts, fold),
+         {:ok, parts} <-
+           fold_merge(points.(%{from: Kernel.max(visible.from, high)}), parts, fold) do
+      Snapshot.note(snapshot, :rollup, window)
+      {:ok, parts}
+    end
+  rescue
+    # The table goes when the instance stops.
+    ArgumentError -> {:error, :closed}
+  catch
+    :unknown -> :unknown
+  end
+
+  # The time of the first point between two that a rollup does not have, or of an older one in its file.
+  defp first_newer(snapshot, rollup, index, low, high) do
+    in_files =
+      for s <- snapshot.segments,
+          s.max_ts >= low and s.min_ts < high,
+          s.max_seq > Rollup.covered(index, rollup.id, s.day),
+          do: Kernel.max(s.min_ts, low)
+
+    in_memory =
+      for {table, _} <- snapshot.tables,
+          {first, _} <- [Buffer.span(table, snapshot.schema.id, low, high)],
+          do: first
+
+    Enum.min(in_files ++ in_memory, fn -> high end)
+  end
+
+  # As `fold/4`, for rows of a rollup.
+  defp fold_summed(plan, view, stats, max) do
+    size = length(plan.group_by)
+    nothing = Map.new(stats, &{&1, if(&1 == :count, do: 0)})
+    none = Enum.map(view.fields, fn _ -> nothing end)
+
+    fn rows, parts ->
+      Enum.reduce(rows, parts, fn {{time, _}, tags, columns}, parts ->
+        window = if plan.interval, do: Rollup.round_down(time, plan.interval), else: 0
+        group = tags |> Tuple.to_list() |> Enum.take(size) |> List.to_tuple()
+        last = Map.get(parts, {:last, tags}) || Enum.map(view.fields, fn _ -> nil end)
+        fields = columns |> Tuple.to_list() |> Enum.chunk_every(7)
+        values = Enum.zip_with(fields, last, &summed(stats, &1, &2))
+
+        lasts =
+          Enum.zip_with(fields, last, fn [_, _, _, _, _, new, _], old ->
+            if new == nil, do: old, else: new
+          end)
+
+        parts = Map.put(parts, {:last, tags}, lasts)
+
+        case parts do
+          %{{^window, ^group} => old} ->
+            %{parts | {window, group} => Enum.zip_with(old, values, &merge/2)}
+
+          _ ->
+            insert(parts, {window, group}, Enum.zip_with(none, values, &merge/2), 2 * max)
+        end
+      end)
+    end
+  end
+
+  defp summed(_, [count | _], _) when count in [nil, 0], do: %{count: 0}
+  defp summed(_, [_, _, _, _, nil, _, _], _), do: throw(:unknown)
+
+  defp summed(stats, [count, sum, min, max, first, _, rise], last) do
+    Map.new(stats, fn
+      :count -> {:count, count}
+      :sum -> {:sum, sum}
+      :min -> {:min, min}
+      :max -> {:max, max}
+      :increase -> {:increase, add(increase(first, last), rise)}
+    end)
+  end
+
+  @doc false
+  # Adds up increases, of which each can be nil.
+  def add(nil, y), do: y
+  def add(x, nil), do: x
+  def add(x, y), do: plus(x, y)
 
   # Whole windows come from the rollup and the points that it does not have yet. That includes
   # points that have expired but still wait to be summed up. The rest of the range, at its ends,
@@ -904,10 +1018,17 @@ defmodule TempoDB.Aggregate do
     end)
   end
 
-  defp increase(_, nil), do: nil
-  defp increase(value, last) when value >= last, do: value - last
+  @doc false
+  def increase(_, nil), do: nil
+  def increase(value, last) when value >= last, do: minus(value, last)
   # The counter started again.
-  defp increase(value, _), do: value
+  def increase(value, _), do: value
+
+  defp minus(x, y) do
+    x - y
+  rescue
+    ArithmeticError -> :infinity
+  end
 
   ## Results
 

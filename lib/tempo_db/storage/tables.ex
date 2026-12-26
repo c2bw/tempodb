@@ -84,17 +84,20 @@ defmodule TempoDB.Storage.Tables do
   # Each is written as soon as those before it are, so that only a few are in memory.
   defp pack(to, tables) do
     tables
-    |> Task.async_stream(&{&1, make(to.root, &1)},
+    |> Task.async_stream(&{&1, make(to, &1)},
       max_concurrency: Adapter.parallel(2),
       timeout: :infinity
     )
-    |> Enum.reduce_while({:ok, nil, []}, fn {:ok, {table, made}}, {:ok, pack, large} ->
+    |> Enum.reduce_while({:ok, nil, [], []}, fn {:ok, {table, made}}, {:ok, pack, large, files} ->
       with {:ok, segment, bytes} <- made,
            {:ok, pack} <- add(to, pack, {table, segment, bytes}) do
-        {:cont, {:ok, pack, large}}
+        {:cont, {:ok, pack, large, files}}
       else
         :large ->
-          {:cont, {:ok, pack, [table | large]}}
+          {:cont, {:ok, pack, [table | large], files}}
+
+        {:file, staged} ->
+          {:cont, {:ok, pack, large, files ++ staged}}
 
         error ->
           with %{} <- pack, do: Pack.abort(pack)
@@ -102,10 +105,10 @@ defmodule TempoDB.Storage.Tables do
       end
     end)
     |> case do
-      {:ok, pack, large} ->
+      {:ok, pack, large, files} ->
         with {:ok, packed} <- finish(to, pack),
-             {:ok, files} <- collect(Enum.reverse(large), &file(to, &1)),
-             do: {:ok, files ++ packed}
+             {:ok, more} <- collect(Enum.reverse(large), &file(to, &1)),
+             do: {:ok, files ++ more ++ packed}
 
       error ->
         error
@@ -141,12 +144,29 @@ defmodule TempoDB.Storage.Tables do
   end
 
   # The old table may still have readers, which know it by its ID.
-  defp make(root, %{copy: segment}) do
-    with {:ok, bytes} <- Segment.bytes(root, segment),
+  defp make(to, %{copy: segment}) do
+    with {:ok, bytes} <- Segment.bytes(to.root, segment),
          do: {:ok, %{segment | id: Layout.new_id(), pack: nil, offset: 0}, bytes}
   end
 
-  defp make(_root, table) do
+  # Whether these rows are few shows only once they are there, and they can take long. Then the file is
+  # written here, from the same rows. With a hook, one step comes after the other.
+  defp make(to, %{size: :unknown} = table) when to.disk.hook == nil do
+    read(table, fn chunks ->
+      chunks = Enum.to_list(chunks)
+      table = %{table | read: & &1.(chunks)}
+
+      if chunks |> Enum.map(&length/1) |> Enum.sum() |> Pack.few?() do
+        make_small(%{table | size: :small})
+      else
+        with {:ok, staged} <- file(to, table), do: {:file, staged}
+      end
+    end)
+  end
+
+  defp make(_to, table), do: make_small(table)
+
+  defp make_small(table) do
     result =
       read(table, fn chunks ->
         chunks = if table.size == :unknown, do: few(chunks), else: chunks

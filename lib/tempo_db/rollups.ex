@@ -12,14 +12,14 @@ defmodule TempoDB.Rollups do
        ]}
 
   A rollup keeps the count, sum, minimum and maximum of each field that holds numbers, for each
-  window and series. A series is a combination of all tags.
+  window and series, and what `:increase` needs: the first and the last value, and how much it rose between them.
+  A series is a combination of all tags.
 
   ## Queries use them on their own
 
   There is nothing to change in a query. `TempoDB.query/3` uses a rollup for an aggregate when
-  that gives **exactly the same**: `:interval` is a multiple of the window, or there is none, the
-  aggregates are among `:count`, `:sum`, `:min`, `:max` and `:mean`, and the fields hold numbers.
-  Filters and groups by any tags are fine. It adds points that came after the last refresh, late
+  that gives **exactly the same**: `:interval` is a multiple of the window, or there is none, and
+  the fields hold numbers. Filters and groups by any tags are fine. It adds points that came after the last refresh, late
   ones too, and reads the points themselves at the ends of a range that cuts through a window.
   Sums and means of floats may differ in the last digits, as they do between files.
 
@@ -44,10 +44,13 @@ defmodule TempoDB.Rollups do
   A rollup that is added later sums up the points that are there. It starts with the first window
   of which no point has expired.
 
-  ## Not for counters
+  ## Counters
 
-  A rollup is for gauges, such as a temperature or a load. The increase of a counter needs its
-  points in order, with the last one before each window, and cannot be computed from minimum and
-  maximum. `:increase` therefore always reads the points, and is not there once they have expired.
+  An increase depends on the order of the points, so for `:increase` a rollup is used up to the first point that it does not
+  have yet, and the points from there on. While points come in order, those are only the newest ones. After a late
+  point, such a query is as slow as without a rollup until the next refresh.
+
+  Rollups that an earlier version wrote do not have increases. Queries for them read the points, and get no
+  increase for what has expired. A day gets them when a new point comes to it.
   """
 end

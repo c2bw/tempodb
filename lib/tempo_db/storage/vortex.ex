@@ -728,9 +728,12 @@ defmodule TempoDB.Storage.Vortex do
   end
 
   defp check(file, schema, path) do
-    if Vortex.schema(file) == columns(schema),
-      do: :ok,
-      else: {:error, {:corrupt_segment, about(path, %{reason: :schema})}}
+    found = Vortex.schema(file)
+
+    if found == columns(schema) or
+         (schema.before != nil and found == columns(%{schema | fields: schema.before})),
+       do: :ok,
+       else: {:error, {:corrupt_segment, about(path, %{reason: :schema})}}
   end
 
   @doc """
@@ -1034,6 +1037,206 @@ defmodule TempoDB.Storage.Vortex do
 
       {:ok, {rows, windows, tags, fields}}
     end
+  end
+
+  def has_field?(file, name), do: List.keymember?(Vortex.schema(file), "field:" <> name, 0)
+
+  @doc """
+  What the increase of counters needs to know of each window of each series, out of tables of `table/5`, of
+  which only rows behind `after_seq` count. Returns a map of `{window, tags}` to `{first_time, last_time, fields}`,
+  where a field is `{count, first, last, rise}`. The rise is that between points of the window, or nil if it has
+  fewer than two. `base` is a start of a window before all points.
+  """
+  def follow(tables, tags, fields, base, window, after_seq) do
+    keys = Enum.map(tags, &("tag:" <> &1))
+    fields = Enum.map(fields, &("field:" <> &1))
+
+    with {:ok, joined} <- Array.concat(tables, @unbounded),
+         {:ok, late} <- behind(joined, after_seq),
+         {:ok, sorted} <- Array.sort(late, keys ++ ["ts_us", "seq"]),
+         {:ok, runs} <- runs(sorted, keys, fields, base, window),
+         {:ok, runs} <- skip_nulls(runs, sorted, keys, fields, base, window) do
+      {:ok,
+       Map.new(runs, fn {key, {first, last, parts}} ->
+         {key,
+          {first, last, for({count, from, to, _, rise} <- parts, do: {count, from, to, rise})}}
+       end)}
+    end
+    |> translate(nil)
+  end
+
+  defp behind(table, 0), do: {:ok, table}
+  defp behind(table, seq), do: Array.filter(table, Expr.gt(Expr.col("seq"), seq))
+
+  # A point follows the one before it that has a value. Where some have none, the neighbours are not
+  # enough, which shows in the number of rises. Then the field is looked at without the other rows.
+  defp skip_nulls(runs, sorted, keys, fields, base, window) do
+    fields
+    |> Enum.with_index()
+    |> Enum.filter(fn {_, n} ->
+      Enum.any?(runs, fn {_, {_, _, parts}} ->
+        {count, _, _, rises, _} = Enum.at(parts, n)
+        count > 1 and rises != count - 1
+      end)
+    end)
+    |> Enum.reduce_while({:ok, runs}, fn {field, n}, {:ok, runs} ->
+      with {:ok, valid} <- Array.filter(sorted, Expr.is_valid(Expr.col(field))),
+           {:ok, found} <- runs(valid, keys, [field], base, window) do
+        {:cont,
+         {:ok,
+          Enum.reduce(found, runs, fn {key, {_, _, [part]}}, runs ->
+            Map.update!(runs, key, fn {first, last, parts} ->
+              {first, last, List.replace_at(parts, n, part)}
+            end)
+          end)}}
+      else
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  # The rows of a series and window follow each other, so they get a number, which is a faster key than text.
+  # Columns that are sorted or computed are only worked out when they are used, and each time again. So
+  # `solid/1` does that once.
+  defp runs(sorted, keys, fields, base, window) do
+    count = Array.length(sorted)
+
+    with true <- count > 0,
+         {:ok, table} <- solid(sorted, ["ts_us" | keys] ++ fields),
+         {:ok, pairs} <- pairs(table, ["ts_us" | keys] ++ fields, count - 1),
+         {:ok, numbers} <- numbers(pairs, keys, base, window),
+         {:ok, column} <- Array.from_buffer(numbers, :i64),
+         {:ok, table} <- Array.with_columns(table, [{"run", column}]),
+         {:ok, ends} <- ends(table, keys, fields),
+         {:ok, rises} <- rises(pairs, column, fields, count - 1) do
+      none = List.duplicate({0, nil}, length(fields))
+
+      {:ok,
+       Map.new(ends, fn {run, first, last, tags, parts} ->
+         parts =
+           Enum.zip_with(parts, Map.get(rises, run, none), fn {count, from, to}, {rises, rise} ->
+             {count, from, to, rises, rise}
+           end)
+
+         {{base + div(first - base, window) * window, tags}, {first, last, parts}}
+       end)}
+    else
+      false -> {:ok, %{}}
+      error -> error
+    end
+  end
+
+  defp solid(table, names) do
+    names
+    |> Enum.reduce_while({:ok, []}, fn name, {:ok, done} ->
+      with {:ok, column} <- Array.child(table, name),
+           {:ok, column} <- Array.canonicalize(column) do
+        {:cont, {:ok, [{name, column} | done]}}
+      else
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, columns} -> columns |> Enum.reverse() |> Array.from_columns()
+      error -> error
+    end
+  end
+
+  # Each row beside the one before it.
+  defp pairs(table, names, count) do
+    names
+    |> Enum.reduce_while({:ok, []}, fn name, {:ok, done} ->
+      with {:ok, column} <- Array.child(table, name),
+           {:ok, old} <- Array.slice(column, 0, count),
+           {:ok, now} <- Array.slice(column, 1, count) do
+        {:cont, {:ok, [{"old:" <> name, old}, {"now:" <> name, now} | done]}}
+      else
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, columns} -> Array.from_columns(columns)
+      error -> error
+    end
+  end
+
+  # The number of the run of each row, as a buffer of `i64`.
+  defp numbers(pairs, keys, base, window) do
+    start = &Expr.divide(Expr.subtract(Expr.col(&1), base), window)
+    same = [Expr.eq(start.("now:ts_us"), start.("old:ts_us")) | Enum.map(keys, &same/1)]
+
+    with {:ok, flags} <- Array.evaluate(pairs, Expr.if_else(Expr.all_of(same), 0, 1)),
+         {:ok, {flags, _}} <- Array.to_buffer(flags, @unbounded),
+         do: {:ok, flags |> number(1, 0, []) |> Enum.reverse() |> IO.iodata_to_binary()}
+  end
+
+  defp number(<<0::64, rest::binary>>, rows, run, done), do: number(rest, rows + 1, run, done)
+
+  defp number(<<_::64, rest::binary>>, rows, run, done),
+    do: number(rest, 1, run + 1, [copies(run, rows) | done])
+
+  defp number(<<>>, rows, run, done), do: [copies(run, rows) | done]
+
+  defp copies(run, rows), do: :binary.copy(<<run::64-signed-native>>, rows)
+
+  defp same(key) do
+    {now, old} = {Expr.col("now:" <> key), Expr.col("old:" <> key)}
+    Expr.any_of([Expr.eq(now, old), Expr.all_of([Expr.is_null(now), Expr.is_null(old)])])
+  end
+
+  defp ends(table, keys, fields) do
+    tags = Enum.with_index(keys, fn key, n -> {"tag#{n}", {:first, key}} end)
+
+    values =
+      for {field, n} <- Enum.with_index(fields),
+          stat <- [:count, :first, :last],
+          do: {"#{stat}#{n}", {stat, field}}
+
+    wanted = [{"from", {:first, "ts_us"}}, {"to", {:last, "ts_us"}}] ++ tags ++ values
+
+    with {:ok, columns} <- by_run(table, wanted) do
+      size = length(columns["run"])
+
+      parts =
+        for {_, n} <- Enum.with_index(fields),
+            do: Enum.zip([columns["count#{n}"], columns["first#{n}"], columns["last#{n}"]])
+
+      parts = parts |> zip(size) |> Enum.map(&Tuple.to_list/1)
+      tags = tags |> Enum.map(fn {name, _} -> columns[name] end) |> zip(size)
+      {:ok, Enum.zip([columns["run"], columns["from"], columns["to"], tags, parts])}
+    end
+  end
+
+  # How often and how much each field rose from one row of a run to the next.
+  defp rises(_, _, _, 0), do: {:ok, %{}}
+
+  defp rises(pairs, runs, fields, count) do
+    names = for {_, n} <- Enum.with_index(fields), do: "rise#{n}"
+    wanted = for name <- names, stat <- [:count, :sum], do: {"#{stat} #{name}", {stat, name}}
+
+    with {:ok, old} <- Array.slice(runs, 0, count),
+         {:ok, now} <- Array.slice(runs, 1, count),
+         {:ok, pairs} <- Array.with_columns(pairs, [{"old", old}, {"run", now}]),
+         {:ok, pairs} <- Array.with_columns(pairs, Enum.zip(names, Enum.map(fields, &climb/1))),
+         {:ok, table} <- solid(pairs, ["run" | names]),
+         {:ok, columns} <- by_run(table, wanted) do
+      parts = for name <- names, do: Enum.zip(columns["count #{name}"], columns["sum #{name}"])
+      parts = parts |> zip(length(columns["run"])) |> Enum.map(&Tuple.to_list/1)
+      {:ok, columns["run"] |> Enum.zip(parts) |> Map.new()}
+    end
+  end
+
+  # A counter that is lower than before started again.
+  defp climb(field) do
+    {now, old} = {Expr.col("now:" <> field), Expr.col("old:" <> field)}
+    more = Expr.if_else(Expr.gte(now, old), Expr.subtract(now, old), now)
+    same = Expr.eq(Expr.col("run"), Expr.col("old"))
+    Expr.if_else(Expr.all_of([same, Expr.is_valid(now), Expr.is_valid(old)]), more, nil)
+  end
+
+  defp by_run(table, wanted) do
+    with {:ok, groups} <- Array.group_by(table, ["run"], wanted, @unbounded),
+         do: Array.to_columns(groups, [structs: false] ++ @unbounded)
   end
 
   def close(%Vortex.File{} = file), do: Vortex.close(file)

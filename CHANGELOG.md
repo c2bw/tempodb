@@ -15,7 +15,7 @@ The first release.
 - **Schemas that grow**: points may bring new tags and fields. `:schema_changes` can forbid it.
 - **Retention and merging**: points expire, and small files are merged, on their own or with `maintain/1`.
   `expire/1` only deletes what has expired.
-- **Rollups** that queries use on their own when the answer is the same, and that can outlive the points.
+- **Rollups** that queries use on their own when the answer is the same, also for `:increase`, and that can outlive the points.
 - **Export and import** of Vortex files, for DuckDB and other programs.
 - **Backups** of an open database with `backup/2`, and `restore/2`. `TempoDB.Offline` lists, verifies and salvages a
   database that is not open.

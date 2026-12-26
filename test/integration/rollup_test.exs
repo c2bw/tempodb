@@ -50,6 +50,15 @@ defmodule TempoDB.RollupTest do
         |> Enum.reject(&(elem(&1, 1) == nil))
         |> Keyword.put(:aggregate, [:count, :sum, :min, :max, :mean])
 
+      # Increases may read the points instead, where some have come that the rollup does not have.
+      for aggregate <- [:increase, [:increase, :count, :max, :sum]] do
+        options = Keyword.put(options, :aggregate, aggregate)
+
+        assert TempoDB.query(db, "cpu", options) ==
+                 {:ok, Reference.query(points, "cpu", options)},
+               inspect(options)
+      end
+
       wanted = Reference.query(points, "cpu", options)
       {rows, used} = rollup_used(db, options)
       assert rows == wanted, inspect(options)
@@ -74,6 +83,8 @@ defmodule TempoDB.RollupTest do
       options = [select: [:x, :n], aggregate: [:count, :sum, :min, :max]] ++ more
       {rows, used} = rollup_used(db, options)
       assert rows == Reference.query(points, "cpu", options), inspect(more)
+      options = Keyword.put(options, :aggregate, [:increase, :min])
+      assert TempoDB.query(db, "cpu", options) == {:ok, Reference.query(points, "cpu", options)}
       assert used != nil
     end
   end
@@ -130,9 +141,9 @@ defmodule TempoDB.RollupTest do
             ], @hour} =
              rollup_used(db, options)
 
-    # Text can only be counted from the points, and counters need their order.
+    # Text can only be counted from the points.
     assert {[_], nil} = rollup_used(db, aggregate: :count)
-    assert {[_], nil} = rollup_used(db, aggregate: :increase, select: [:n])
+    assert {[_], @hour} = rollup_used(db, aggregate: :increase, select: [:n])
     assert {:ok, %{rollup_files: 4}} = TempoDB.verify(db)
     :ok = TempoDB.close(db)
   end
@@ -180,10 +191,11 @@ defmodule TempoDB.RollupTest do
     assert wanted_late != wanted
     assert {:ok, ^wanted_late} = TempoDB.query(db, "cpu", whole)
 
-    # While summing up fails, the file with the late point stays. The other can go.
+    # While summing up fails, the file with the late point stays. So does the other, as an increase can need
+    # the points around a late one.
     Agent.update(agent, fn _ -> true end)
     assert {:error, {:maintenance_failed, _}} = TempoDB.maintain(db)
-    assert {:ok, %{segments: 1, rollup_files: 2}} = TempoDB.info(db)
+    assert {:ok, %{segments: 2, rollup_files: 2}} = TempoDB.info(db)
     assert {:ok, ^wanted_late} = TempoDB.query(db, "cpu", whole)
     Agent.update(agent, fn _ -> false end)
     :ok = TempoDB.maintain(db)
@@ -234,6 +246,171 @@ defmodule TempoDB.RollupTest do
              TempoDB.drop_rollup(db, "cpu", {:minutes, 5})
 
     :ok = TempoDB.close(db)
+  end
+
+  # Counters that rise, start again, and sometimes have no value.
+  defp counters(times, seed) do
+    :rand.seed(:exsss, {seed, 1, 1})
+
+    {points, _} =
+      Enum.map_reduce(times, %{}, fn time, last ->
+        host = Enum.random([nil, "", "a", "b"])
+        old = Map.get(last, host, 0)
+        new = if :rand.uniform(20) == 1, do: :rand.uniform(5), else: old + :rand.uniform(50) - 1
+        # The first one gives the type.
+        n = if last == %{} or :rand.uniform(6) > 1, do: new
+        tags = if host, do: %{host: host}, else: %{}
+        {{"cpu", time, tags, %{n: n, x: new / 8}}, Map.put(last, host, new)}
+      end)
+
+    points
+  end
+
+  defp increases(db, points, more \\ []) do
+    for aggregate <- [:increase, [:count, :increase, :mean, :min]],
+        interval <- [nil, {:minutes, 5}, {:minutes, 30}, {:days, 1}],
+        shape <- [[], [group_by: [:host]], [tags: %{host: "a"}], [order: :desc, limit: 3]] do
+      options =
+        [select: [:n, :x], aggregate: aggregate, interval: interval]
+        |> Enum.reject(&(elem(&1, 1) == nil))
+        |> Kernel.++(shape ++ more)
+
+      {rows, used} = rollup_used(db, options)
+      assert rows == Reference.query(points, "cpu", options), inspect(options)
+      used
+    end
+  end
+
+  test "increases of counters from a rollup, with late points at any time", %{tmp_dir: dir} do
+    options = [maintenance: :manual, rollups: [{"cpu", {:minutes, 5}}]]
+    {:ok, db} = TempoDB.open(dir, options)
+    from = 20_000 * @day + 22 * @hour
+    first = write(db, counters(for(n <- 0..599, do: from + n * 20_000_000), 1))
+    :ok = TempoDB.maintain(db)
+    assert db |> increases(first) |> Enum.uniq() == [5 * @minute]
+    cut = {from + 7 * @minute + 1, from + 3 * @hour - 1}
+    assert db |> increases(first, range: cut) |> Enum.uniq() == [5 * @minute]
+
+    # At the end, as it is while graphs are drawn: in memory, in a file, and in the rollup.
+    next = counters(for(n <- 600..700, do: from + n * 20_000_000), 2)
+    points = first ++ write(db, next)
+    assert db |> increases(points) |> Enum.uniq() == [5 * @minute]
+    :ok = TempoDB.flush(db)
+    assert db |> increases(points) |> Enum.uniq() == [5 * @minute]
+    :ok = TempoDB.maintain(db)
+    assert db |> increases(points) |> Enum.uniq() == [5 * @minute]
+
+    # Between others, at the same time as others, and before all.
+    late =
+      counters(for(n <- [3, 3, 250, 251, 420, 699], s <- 0..1, do: from + n * 20_000_000 + s), 3) ++
+        counters([from - 1, from - @hour], 4)
+
+    points = points ++ write(db, late)
+    increases(db, points)
+    :ok = TempoDB.flush(db)
+    increases(db, points)
+    :ok = TempoDB.maintain(db)
+    assert db |> increases(points) |> Enum.uniq() == [5 * @minute]
+    assert {:ok, _} = TempoDB.verify(db)
+    :ok = TempoDB.close(db)
+    {:ok, db} = TempoDB.open(dir, options)
+    assert db |> increases(points) |> Enum.uniq() == [5 * @minute]
+    :ok = TempoDB.close(db)
+  end
+
+  test "increases stay after the points have expired", %{tmp_dir: dir} do
+    start = 20_000 * @day
+    {time, clock} = clock(start + @day)
+    rollups = [{"cpu", {:minutes, 5}}]
+    options = [clock: clock, maintenance: :manual, retention: {:days, 2}, rollups: rollups]
+    {:ok, db} = TempoDB.open(dir, options)
+    points = write(db, counters(for(n <- 0..299, do: start + n * @minute), 5))
+    :ok = TempoDB.maintain(db)
+    # It is taken, and has expired itself when it is summed up.
+    points = points ++ write(db, counters([start + 90 * @minute + 7], 6))
+    # Also in the first window that a query can see.
+    points = points ++ write(db, counters([start + 1], 9))
+    :atomics.add(time, 1, 3 * @day)
+    increases(db, points)
+    increases(db, points, range: {start, start + 5 * @hour})
+    :ok = TempoDB.maintain(db)
+    :ok = TempoDB.maintain(db)
+    assert {:ok, %{segments: 0}} = TempoDB.info(db)
+    assert db |> increases(points) |> Enum.uniq() == [5 * @minute]
+    points = points ++ write(db, counters([start + 4 * @day, start + 4 * @day + 9], 7))
+    assert db |> increases(points) |> Enum.uniq() == [5 * @minute]
+    :ok = TempoDB.close(db)
+  end
+
+  test "increases beyond 64 bits and beyond the floats", %{tmp_dir: dir} do
+    {:ok, db} = TempoDB.open(dir, maintenance: :manual, rollups: [{"cpu", {:days, 1}}])
+    big = 0x7FFFFFFFFFFFFFFF
+    low = -0x8000000000000000
+
+    points =
+      for {i, n} <- Enum.with_index([low, big, low, big, 5]),
+          do: {"cpu", n, %{}, %{i: i, f: if(rem(n, 2) == 0, do: -1.7e308, else: 1.7e308)}}
+
+    write(db, points)
+    :ok = TempoDB.maintain(db)
+    options = [select: [:i], aggregate: :increase]
+    assert {rows, @day} = rollup_used(db, options)
+    assert rows == Reference.query(points, "cpu", options)
+    options = [select: [:f], aggregate: :increase]
+    assert {:error, {:overflow, %{aggregate: :increase}}} = TempoDB.query(db, "cpu", options)
+
+    assert {:error, {:overflow, _}} =
+             TempoDB.query(db, "cpu", [rollups: false] ++ options)
+
+    :ok = TempoDB.close(db)
+  end
+
+  test "following points in Vortex gives the same as one by one" do
+    fields = ["n", "x", "never"]
+    points = counters(Enum.map(0..999, &div(&1 * 7, 3)), 8)
+
+    rows =
+      for {{_, time, tags, f}, seq} <- Enum.with_index(points, 1),
+          do: {time, seq, tags[:host], f.n, f.x}
+
+    column = fn at, type ->
+      Vortex.Array.from_list!(Enum.map(rows, &elem(&1, at)), dtype: type)
+    end
+
+    table =
+      Vortex.Array.from_columns!([
+        {"ts_us", column.(0, :i64)},
+        {"seq", column.(1, :i64)},
+        {"tag:host", column.(2, {:nullable, :utf8})},
+        {"field:n", column.(3, {:nullable, :i64})},
+        {"field:x", column.(4, {:nullable, :f64})},
+        {"field:never",
+         Vortex.Array.from_list!(List.duplicate(nil, 1000), dtype: {:nullable, :i64})}
+      ])
+
+    tables = for at <- [500, 0], do: Vortex.Array.slice!(table, at, 500)
+
+    for window <- [1, 50, 400, 5_000], after_seq <- [0, 700, 999, 1000] do
+      wanted =
+        rows
+        |> Enum.filter(&(elem(&1, 1) > after_seq))
+        |> Enum.group_by(&{div(elem(&1, 0), window) * window, {elem(&1, 2)}})
+        |> Map.new(fn {key, rows} ->
+          ends =
+            for at <- [3, 4, nil] do
+              values = for row <- rows, at, v = elem(row, at), v != nil, do: v
+              pairs = Enum.zip(values, Enum.drop(values, 1))
+              rises = for {a, b} <- pairs, do: if(b >= a, do: b - a, else: b)
+              rise = if rises != [], do: Enum.sum(rises)
+              {length(values), List.first(values), List.last(values), rise}
+            end
+
+          {key, {elem(hd(rows), 0), elem(List.last(rows), 0), ends}}
+        end)
+
+      assert TempoDB.Storage.Vortex.follow(tables, ["host"], fields, 0, window, after_seq) ==
+               {:ok, wanted}
+    end
   end
 
   test "a rollup that begins after points have expired starts with a whole window", %{

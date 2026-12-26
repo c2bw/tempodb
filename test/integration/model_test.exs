@@ -212,13 +212,11 @@ defmodule TempoDB.ModelCase do
     window = &(&1 * Integer.floor_div(trunc(&2), &1))
 
     used =
-      if :increase not in List.wrap(options[:aggregate]) do
-        Enum.find([@day, div(@day, 24)], fn length ->
-          options[:interval] != {:milliseconds, 1} and
-            not (length == @day and options[:interval] == {:hours, 7}) and
-            -window.(length, -from) < window.(length, to)
-        end)
-      end
+      Enum.find([@day, div(@day, 24)], fn length ->
+        options[:interval] != {:milliseconds, 1} and
+          not (length == @day and options[:interval] == {:hours, 7}) and
+          -window.(length, -from) < window.(length, to)
+      end)
 
     fn time ->
       time >= floor or

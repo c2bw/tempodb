@@ -201,6 +201,12 @@ the points with higher numbers, from files and memory. So there is no moment, be
 flush, a merge, a late point or a crash, in which a point is missing or counted twice, and no list
 of windows to be refreshed that could get lost. Points are deleted only when all rollups have them.
 
+Increases of counters depend on the order of points, so newer points cannot just be added. A query takes the rollup up to the
+first point that it does not have, and all points from there on. A row has the first and last value of its window, which
+join it to the windows beside it. A refresh adds points at the end of a window, and follows a window with a late point anew. That
+needs all of its points, so a file also stays while an older point waits for a rollup. If a row does not know its increase, the
+query reads the points.
+
 Reading a table takes about as long for a day as for a month, so finished days are combined into one small
 table per month. That is safe only while no rollup is stale: then a table with everything up to the checkpoint
 says so for all of its days, also those without points. A late point in an old month means that its whole table

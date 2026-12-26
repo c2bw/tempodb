@@ -125,6 +125,12 @@ Each has one or more days in a row of one rollup and month, and no day is in two
 of the window, `seq` counts the rows, and each field `f` with numbers has `field:f.count` (`i64`),
 `field:f.sum`, `field:f.min` and `field:f.max`. The sum of integers is a `decimal(38, 0)`.
 
+For increases of counters there are `field:f.first` and `field:f.last`, the first and last value that is not null, and `field:f.rise`,
+the sum of what it rose from each value to the next within the window. A value that is lower than the one
+before counts in full. It is null with fewer than two values, and a `decimal(38, 0)` for integers. `field:last_us` is the
+time of the last point of the row, with or without values. All of these are null where they are not known. Files from before there were increases do
+not have these columns, and are still valid.
+
 A file sums up exactly the points of its days with a sequence number up to the covered one, also of days
 between its first and last window that have no row. So the
 answer for whole windows is always the file and the points with higher numbers together.
@@ -203,9 +209,11 @@ They replace files, and commit like a flush, with the same checkpoint.
   over 512 KiB after a merge.
 - Points expire when the clock passes their time and the retention. The floor in the manifest rises
   with each commit and never falls. A file goes once all of its points are before the floor **and**
-  every rollup of the measurement covers it.
+  every rollup of the measurement covers it, the window of its last point is before the floor too, and no older point
+  waits for a rollup.
 - A refresh adds the points above the covered sequence to the table of a rollup that has their day, in a new
-  one that replaces it, or makes one for a new day. One job does this for all rollups of some days, and small
+  one that replaces it, or makes one for a new day. Windows before the first and behind the last of these points are copied. The increase
+  of a window with a late point is computed again from all of its points. One job does this for all rollups of some days, and small
   tables of a month share a pack.
 - When no rollup needs a refresh, tables of a rollup and month that follow each other are combined, up to
   16,384 rows and 512 KiB. The new table covers everything up to the checkpoint. The two newest days of a

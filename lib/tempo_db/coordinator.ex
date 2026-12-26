@@ -1061,19 +1061,35 @@ defmodule TempoDB.Coordinator do
     })
   end
 
-  # Points stay until every rollup has them.
+  # Points stay until every rollup has them, and no other can come between them any more. To follow a counter
+  # past a late point, a refresh needs all points of its window, and a query all that come after it.
   defp expired?(%{rollup_id: 0} = segment, state) do
     floor = state.floors[segment.measurement_id]
 
     floor != nil and segment.max_ts < floor and
       Enum.all?(state.rollups, fn rollup ->
         rollup.measurement_id != segment.measurement_id or segment.max_ts < rollup.floor or
-          Rollup.covered(state.rollup_files, rollup.id, segment.day) >= segment.max_seq
+          (has?(state, rollup, segment) and
+             closed?(state, rollup, floor, Rollup.round_up(segment.max_ts + 1, rollup.window)))
       end)
   end
 
   defp expired?(segment, state),
     do: segment.max_ts < Enum.find(state.rollups, &(&1.id == segment.rollup_id)).floor
+
+  defp has?(state, rollup, segment),
+    do: Rollup.covered(state.rollup_files, rollup.id, segment.day) >= segment.max_seq
+
+  defp closed?(state, rollup, floor, to) do
+    id = rollup.measurement_id
+    buffers = [state.active | if(state.frozen, do: [state.frozen.buffer], else: [])]
+
+    to <= floor and
+      Enum.all?(buffers, &(Buffer.span(&1.table, id, rollup.floor, to) == nil)) and
+      Enum.all?(Map.get(state.segments, id, []), fn s ->
+        s.min_ts >= to or s.max_ts < rollup.floor or has?(state, rollup, s)
+      end)
+  end
 
   defp next_job(%{manifest: manifest, options: options} = state, force?) do
     stale = Rollup.next(state.rollups, state.segments, state.rollup_files)

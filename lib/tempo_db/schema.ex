@@ -6,7 +6,8 @@ defmodule TempoDB.Schema do
   # from before a column was added is shorter, and lacks exactly the last ones.
 
   @enforce_keys [:id, :measurement, :version, :tags, :fields]
-  defstruct @enforce_keys
+  # `before` has the fields of older files of the same version, which only summaries have.
+  defstruct @enforce_keys ++ [before: nil]
 
   @type type :: :int64 | :float64 | :string | :boolean
   @type t :: %__MODULE__{

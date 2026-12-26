@@ -29,6 +29,12 @@ defmodule TempoDB.CompatibilityTest do
     ]
 
     assert TempoDB.query(db, "cpu", options) == {:ok, Reference.query(points, "cpu", options)}
+
+    # Rollups of that time do not have increases, so the points are read.
+    for interval <- [{:seconds, 7}, {:hours, 2}, {:days, 1}] do
+      options = [aggregate: :increase, select: [:usage], interval: interval]
+      assert TempoDB.query(db, "cpu", options) == {:ok, Reference.query(points, "cpu", options)}
+    end
   end
 
   test "a database of storage version 3 opens", %{tmp_dir: dir} do
@@ -50,6 +56,23 @@ defmodule TempoDB.CompatibilityTest do
     :ok = TempoDB.maintain(db)
     check(db, points, ["cpu", "log é"])
     summary.()
+
+    # A new point on a day brings the increases of all its windows into the rollup.
+    test = self()
+    handler = inspect(test)
+    event = [:tempo_db, :query, :stop]
+    send_it = fn _, _, metadata, _ -> if self() == test, do: send(test, {:query, metadata}) end
+    :ok = :telemetry.attach(handler, event, send_it, nil)
+    {"cpu", time, tags, fields} = points |> Enum.filter(&(elem(&1, 0) == "cpu")) |> List.last()
+    new = {"cpu", time + 1, tags, fields}
+    :ok = TempoDB.write_batch(db, Reference.entries([new]))
+    :ok = TempoDB.maintain(db)
+    range = {20_000 * 86_400_000_000, 20_001 * 86_400_000_000}
+    options = [aggregate: :increase, select: [:usage], interval: {:minutes, 5}, range: range]
+    wanted = Reference.query(points ++ [new], "cpu", options)
+    assert TempoDB.query(db, "cpu", options) == {:ok, wanted}
+    assert_receive {:query, %{rollup: 300_000_000}}
+    :telemetry.detach(handler)
     assert {:ok, _} = TempoDB.verify(db)
     :ok = TempoDB.close(db)
   end

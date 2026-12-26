@@ -8,6 +8,10 @@ defmodule TempoDB.Rollup do
   # always add up to the whole, also with late points, during flushes, and before a refresh. A refresh
   # adds those points to the old table. It never needs a point twice, and so none that has expired.
   #
+  # The increase of a counter depends on the order of the points. For it a row has the first and the last value
+  # of each field, how much it rose between them, and the time of the last point. Later points are added at the
+  # end. Windows in which a late point came are followed anew from the points, see `follow/7`.
+  #
   # A refresh makes a table for each new day. Later the days of a month are combined, as long as that is
   # a small table, because a chart takes about as long for a day as for a month in one table.
 
@@ -23,6 +27,10 @@ defmodule TempoDB.Rollup do
 
   @day 86_400_000_000
   @stats [:count, :sum, :min, :max]
+  @order [:first, :last, :rise]
+  # Rows of points that are followed at once.
+  @follow_rows 500_000
+  @follow_bytes 256 * 1024 * 1024
   @days_per_job 31
   @files_per_job 128
   @chunk_rows 8192
@@ -31,18 +39,24 @@ defmodule TempoDB.Rollup do
 
   @doc "The columns of a rollup file, given the schema of the points. New ones go to the end."
   def schema(%Schema{} = schema) do
-    fields =
-      for {name, type} <- schema.fields, type in [:int64, :float64], stat <- @stats do
-        {column(name, stat),
-         case {stat, type} do
-           {:count, _} -> :int64
-           # A sum of integers can need more than 64 bits.
-           {:sum, :int64} -> :integer
-           _ -> type
-         end}
-      end
+    # Files from before increases do not have what is in `@order`, and stay as they are.
+    %{
+      schema
+      | fields: [{"last_us", :int64} | columns(schema, @stats ++ @order)],
+        before: columns(schema, @stats)
+    }
+  end
 
-    %{schema | fields: fields}
+  defp columns(schema, stats) do
+    for {name, type} <- schema.fields, type in [:int64, :float64], stat <- stats do
+      {column(name, stat),
+       case {stat, type} do
+         {:count, _} -> :int64
+         # A sum of integers can need more than 64 bits.
+         {stat, :int64} when stat in [:sum, :rise] -> :integer
+         _ -> type
+       end}
+    end
   end
 
   defp column(field, stat), do: "#{field}.#{stat}"
@@ -55,6 +69,9 @@ defmodule TempoDB.Rollup do
       for stat <- stats, do: {stat, if(stat == :count, do: :sum, else: stat), column(name, stat)}
     end
   end
+
+  @doc "The columns of a rollup file for the increases of some fields: `{count, sum, min, max, first, last, rise}` of each."
+  def ordered(fields), do: for(name <- fields, stat <- @stats ++ @order, do: column(name, stat))
 
   def round_up(time, window), do: -Integer.floor_div(-time, window) * window
   def round_down(time, window), do: Integer.floor_div(time, window) * window
@@ -95,8 +112,7 @@ defmodule TempoDB.Rollup do
   def choose(_rollups, %{rollups: false}, _view), do: nil
 
   def choose(rollups, plan, view) do
-    exact? =
-      :increase not in plan.aggregates and Enum.all?(view.types, &(&1 in [:int64, :float64]))
+    exact? = Enum.all?(view.types, &(&1 in [:int64, :float64]))
 
     rollups
     |> Enum.filter(fn r ->
@@ -162,12 +178,10 @@ defmodule TempoDB.Rollup do
       )
       |> Map.keys()
       |> Enum.map(fn {rollup, [table] = old, days} ->
-        newer =
-          for s <- Map.fetch!(raw, rollup.measurement_id),
-              s.day in days and s.max_seq > table.covered,
-              do: s
-
-        {rollup, old, newer}
+        all = for s <- Map.fetch!(raw, rollup.measurement_id), s.day in days, do: s
+        # With all points of these days, as a late one can need those around it.
+        newer = for s <- all, s.max_seq > table.covered, uniq: true, do: s.day
+        {rollup, old, Enum.filter(all, &(&1.day in newer))}
       end)
 
     fresh_work = fresh_work(fresh, raw, index)
@@ -309,7 +323,7 @@ defmodule TempoDB.Rollup do
   @doc """
   Writes tables anew, see `TempoDB.Storage.Tables`. Runs in a worker.
 
-  `work` has `{rollup, old_tables, tables_with_newer_points}`, and `covered` is the checkpoint of the
+  `work` has `{rollup, old_tables, points}` with all files of the days that have newer points, and `covered` is the checkpoint of the
   manifest that they are from. `source` and `current` are as for `TempoDB.Compaction.run/5`.
   """
   def run(to, source, work, current, covered, keep) do
@@ -441,12 +455,45 @@ defmodule TempoDB.Rollup do
     |> Stream.map(fn {{window, _}, tags, values} -> {window, tags, values} end)
   end
 
-  # Whole day in one aggregation call, falling back to halving only if groups exceed @max_groups.
+  # Windows before the first new point and behind the last one stay as they are.
   defp sum_day(snapshot, rollup, day, old, raw, schema) do
     {from, to} = Segment.day_range(day)
     start = max(from, rollup.floor)
     raw = Enum.filter(raw, &(&1.day == day))
+    newer = if old, do: Enum.filter(raw, &(&1.max_seq > old.covered)), else: raw
 
+    cond do
+      start >= to ->
+        []
+
+      # A table from before there were increases gets them for all windows that still have points.
+      old == nil or newer == [] or not ordered?(snapshot, old) ->
+        sum_windows(snapshot, rollup, old, raw, schema, start, to)
+
+      true ->
+        {first, last} = {Enum.min_by(newer, & &1.min_ts), Enum.max_by(newer, & &1.max_ts)}
+        low = first.min_ts |> round_down(rollup.window) |> max(start) |> min(to)
+        high = (last.max_ts + 1) |> round_up(rollup.window) |> max(low) |> min(to)
+        copy = &copy(snapshot, [old], &1, &2, schema(schema))
+        sums = sum_windows(snapshot, rollup, old, raw, schema, low, high)
+        [copy.(start, low), sums, copy.(high, to)] |> Stream.concat()
+    end
+  end
+
+  defp ordered?(snapshot, table) do
+    with {:ok, file} <- Snapshot.open(snapshot, table) do
+      try do
+        Adapter.has_field?(file, "last_us")
+      after
+        Snapshot.close(snapshot, file)
+      end
+    else
+      error -> throw({:rollup, error})
+    end
+  end
+
+  # All in one aggregation call, falling back to halving only if groups exceed @max_groups.
+  defp sum_windows(snapshot, rollup, old, raw, schema, start, to) do
     if start >= to do
       []
     else
@@ -461,14 +508,230 @@ defmodule TempoDB.Rollup do
 
       view = Plan.view(schema, schema.tags, fields)
       after_seq = if old, do: old.covered, else: 0
+      newer = Enum.filter(raw, &(&1.max_seq > after_seq))
+      sums = sum_range(snapshot, old, newer, plan, view, after_seq, start, to)
+      order = order(snapshot, rollup, old, raw, schema, fields, sums, start, to)
 
-      snapshot
-      |> sum_range(old, raw, plan, view, after_seq, start, to)
-      |> Enum.map(fn {{window, tags}, values} ->
-        stats = Enum.flat_map(values, fn part -> Enum.map(@stats, &part[&1]) end)
-        {window, tags, List.to_tuple(stats)}
+      Enum.map(sums, fn {{window, tags} = key, values} ->
+        {last_us, ends} = Map.fetch!(order, key)
+
+        stats =
+          Enum.zip_with(values, ends, fn part, {first, last, rise} ->
+            Enum.map(@stats, &part[&1]) ++ [first, last, rise]
+          end)
+
+        {window, tags, List.to_tuple([last_us | Enum.concat(stats)])}
       end)
     end
+  end
+
+  # For each window of a series the time of its last point, and `{first, last, rise}` of each field. All are nil
+  # if they are not known, because the table is from before there were increases and its points have expired.
+  defp order(snapshot, rollup, old, raw, schema, fields, sums, from, to) do
+    after_seq = if old, do: old.covered, else: 0
+    follow = &follow(snapshot, rollup.window, &1, schema, fields, &2, &3, &4)
+    newer = follow.(Enum.filter(raw, &(&1.max_seq > after_seq)), after_seq, from, to)
+    known = if old, do: known(snapshot, old, schema, fields, from, to), else: %{}
+
+    {done, late} =
+      Enum.reduce(sums, {%{}, []}, fn {key, _}, {done, late} ->
+        case {known, newer} do
+          {%{^key => {_, last, ends}}, %{^key => {first, new_last, more}}}
+          when last != nil and first >= last ->
+            {Map.put(done, key, {new_last, Enum.zip_with(ends, more, &join/2)}), late}
+
+          {%{^key => {_, last, ends}}, newer} when last != nil and not is_map_key(newer, key) ->
+            {Map.put(done, key, {last, ends}), late}
+
+          {known, %{^key => {_, last, ends}}} when not is_map_key(known, key) ->
+            {Map.put(done, key, {last, ends}), late}
+
+          _ ->
+            {done, [key | late]}
+        end
+      end)
+
+    again =
+      late
+      |> Enum.map(&elem(&1, 0))
+      |> Enum.uniq()
+      |> Enum.sort()
+      |> runs_of(rollup.window)
+      |> Enum.reduce(%{}, fn {first, last}, found ->
+        Map.merge(found, follow.(raw, 0, first, last + rollup.window))
+      end)
+
+    counts = Map.new(sums)
+
+    late
+    |> Enum.reduce(done, fn key, done ->
+      found =
+        with %{^key => {_, last, ends}} <- again,
+             true <- Enum.map(ends, &elem(&1, 0)) == Enum.map(counts[key], & &1.count),
+             do: {last, ends},
+             else: (_ -> {nil, Enum.map(fields, fn _ -> {0, nil, nil, nil} end)})
+
+      Map.put(done, key, found)
+    end)
+    |> Map.new(fn {key, {last, ends}} ->
+      {key, {last, Enum.map(ends, fn {_, first, last, rise} -> {first, last, rise} end)}}
+    end)
+  end
+
+  # Windows that follow each other, as the first and the last one.
+  defp runs_of(windows, length) do
+    windows
+    |> Enum.reduce([], fn
+      window, [{first, last} | runs] when window == last + length -> [{first, window} | runs]
+      window, runs -> [{window, window} | runs]
+    end)
+    |> Enum.reverse()
+  end
+
+  defp join({0, _, _, _}, more), do: more
+  defp join(ends, {0, _, _, _}), do: ends
+
+  defp join({n, first, last, rise}, {m, next, new_last, more}) do
+    between = Aggregate.increase(next, last)
+    {n + m, first, new_last, Enum.reduce([between, more], rise, &Aggregate.add/2)}
+  end
+
+  # What the table has already, as `follow/8` returns it.
+  defp known(snapshot, old, schema, fields, from, to) do
+    whole = schema(schema)
+    view = Plan.view(whole, schema.tags, ["last_us" | ordered(fields)])
+    filter = %{from: from, to: to, tags: [], after_seq: 0}
+
+    snapshot
+    |> put_in([:options, :max_open_segments], 1)
+    |> Merge.new([old], filter, view)
+    |> Merge.chunks(@chunk_rows, @chunk_bytes)
+    |> Stream.concat()
+    |> Map.new(fn {{window, _}, tags, values} ->
+      [last | stats] = Tuple.to_list(values)
+
+      ends =
+        for [count, _, _, _, first, last, rise] <- Enum.chunk_every(stats, 7),
+            do: {count || 0, first, last, rise}
+
+      {{window, tags}, {nil, last, ends}}
+    end)
+  end
+
+  # Follows the points of some files from one to the next, in ranges that fit in memory.
+  defp follow(_, _, [], _, _, _, _, _), do: %{}
+
+  defp follow(snapshot, window, raw, schema, fields, after_seq, from, to) do
+    raw = Enum.filter(raw, &(&1.max_ts >= from and &1.min_ts < to))
+
+    if raw == [] do
+      %{}
+    else
+      from = max(from, round_down(raw |> Enum.map(& &1.min_ts) |> Enum.min(), window))
+      to = min(to, round_down(raw |> Enum.map(& &1.max_ts) |> Enum.max(), window) + window)
+
+      rows =
+        raw
+        |> Enum.map(
+          &div(
+            &1.rows * (min(to, &1.max_ts + 1) - max(from, &1.min_ts)),
+            &1.max_ts + 1 - &1.min_ts
+          )
+        )
+        |> Enum.sum()
+
+      narrow = %{schema | fields: Enum.filter(schema.fields, fn {name, _} -> name in fields end)}
+
+      files =
+        for segment <- raw do
+          case Snapshot.open(snapshot, segment) do
+            {:ok, file} -> file
+            error -> throw({:rollup, error})
+          end
+        end
+
+      try do
+        windows = div(to - from, window)
+        parts = min(windows, div(rows, @follow_rows) + 1)
+        cuts = for n <- 0..parts, do: from + div(windows * n, parts) * window
+
+        cuts
+        |> Enum.zip(tl(cuts))
+        |> Enum.reduce(%{}, fn {from, to}, found ->
+          Map.merge(found, follow_part(snapshot, files, raw, narrow, window, after_seq, from, to))
+        end)
+      after
+        Enum.each(files, &Snapshot.close(snapshot, &1))
+      end
+    end
+  end
+
+  defp follow_part(snapshot, files, raw, schema, window, after_seq, from, to) do
+    # The tables of the part before are small terms that hold much native memory.
+    :erlang.garbage_collect()
+    fields = Enum.map(schema.fields, &elem(&1, 0))
+
+    tables =
+      Enum.reduce_while(files, {[], 2 * @follow_rows, @follow_bytes}, fn file,
+                                                                         {tables, rows, bytes} ->
+        case Adapter.table(file, schema, {from, to}, rows, bytes) do
+          {:ok, _, 0, _} -> {:cont, {tables, rows, bytes}}
+          {:ok, table, count, size} -> {:cont, {[table | tables], rows - count, bytes - size}}
+          :too_large -> {:halt, :too_large}
+          error -> throw({:rollup, error})
+        end
+      end)
+
+    case tables do
+      {[], _, _} ->
+        %{}
+
+      :too_large when to - from > window ->
+        middle = from + div(div(to - from, window), 2) * window
+
+        Map.merge(
+          follow_part(snapshot, files, raw, schema, window, after_seq, from, middle),
+          follow_part(snapshot, files, raw, schema, window, after_seq, middle, to)
+        )
+
+      :too_large ->
+        by_rows(snapshot, raw, schema, window, after_seq, from, to)
+
+      {tables, _, _} ->
+        case Adapter.follow(tables, schema.tags, fields, from, window, after_seq) do
+          {:ok, found} ->
+            found
+
+          # Differences of integers have no bound here, unlike those of Vortex.
+          {:error, {:vortex, %{code: :overflow}}} ->
+            by_rows(snapshot, raw, schema, window, after_seq, from, to)
+
+          error ->
+            throw({:rollup, error})
+        end
+    end
+  end
+
+  @doc false
+  # The same as `TempoDB.Storage.Vortex.follow/6`, one row after the other.
+  def by_rows(snapshot, raw, schema, window, after_seq, from, to) do
+    fields = Enum.map(schema.fields, &elem(&1, 0))
+    full = Map.fetch!(snapshot.schemas, schema.version)
+    filter = %{from: from, to: to, tags: [], after_seq: after_seq}
+
+    snapshot
+    |> Merge.new(raw, filter, Plan.view(full, schema.tags, fields))
+    |> Merge.chunks(@chunk_rows, @chunk_bytes)
+    |> Stream.concat()
+    |> Enum.reduce(%{}, fn {{time, _}, tags, values}, found ->
+      new =
+        for value <- Tuple.to_list(values),
+            do: {if(value == nil, do: 0, else: 1), value, value, nil}
+
+      Map.update(found, {round_down(time, window), tags}, {time, time, new}, fn {first, _, ends} ->
+        {first, time, Enum.zip_with(ends, new, &join/2)}
+      end)
+    end)
   end
 
   defp sum_range(snapshot, old, raw, plan, view, after_seq, from, to) do
