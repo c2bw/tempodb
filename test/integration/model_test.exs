@@ -214,7 +214,8 @@ defmodule TempoDB.ModelCase do
     used =
       if :increase not in List.wrap(options[:aggregate]) do
         Enum.find([@day, div(@day, 24)], fn length ->
-          options[:interval] not in [{:milliseconds, 1}, if(length == @day, do: {:hours, 7})] and
+          options[:interval] != {:milliseconds, 1} and
+            not (length == @day and options[:interval] == {:hours, 7}) and
             -window.(length, -from) < window.(length, to)
         end)
       end

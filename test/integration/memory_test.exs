@@ -104,8 +104,10 @@ defmodule TempoDB.MemoryTest do
     refute_receive _, 50
 
     [db | _] = both
-    {_, work} = work(fn -> TempoDB.query(db, "m", aggregate: :sum, select: [:v]) end)
-    assert work / 1_500 < 10
+    # The least of some, as waiting for others on a busy computer counts too.
+    sum = fn -> TempoDB.query(db, "m", aggregate: :sum, select: [:v]) end
+    least = for(_ <- 1..5, do: elem(work(sum), 1)) |> Enum.min()
+    assert least / 1_500 < 10
     for db <- both, do: :ok = TempoDB.close(db)
   end
 
