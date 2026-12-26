@@ -43,6 +43,23 @@ defmodule TempoDB.SmallReadTest do
     points |> Reference.query("m", options) |> List.first()
   end
 
+  test "the times of a large file are read in parts", %{tmp_dir: dir} do
+    db = open(dir)
+    points = write(db, points(0..21_999))
+    :ok = TempoDB.flush(db)
+    TempoDB.close(db)
+    [path] = Path.wildcard(Path.join(dir, "segments/**/*.vortex"))
+    {:ok, file} = Vortex.open(path)
+    all = points |> Enum.map(&elem(&1, 1)) |> Enum.sort()
+
+    for step <- [1000, 2048], steps <- [1, 2, 3, 256] do
+      assert TempoDB.Storage.Vortex.times(file, 22_000, step, steps) ==
+               {:ok, Enum.take_every(all, step)}
+    end
+
+    Vortex.close(file)
+  end
+
   test "ranges that cut a large file anywhere", %{tmp_dir: dir} do
     db = open(dir)
     points = write(db, points(0..21_999))

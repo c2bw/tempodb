@@ -71,7 +71,8 @@ defmodule TempoDB.Compaction do
 
   @doc """
   Chooses tables to rewrite in one job, or nil. By itself it merges files of about the same size, so
-  that a point is rewritten only a few times. With `force?` two are enough, and in the end there is
+  that a point is rewritten only a few times. They follow each other in time, so that a query for a short range
+  reads few files. With `force?` two are enough, and in the end there is
   one table for each measurement and day.
 
   Small tables are chosen as whole packs, or as small files of their own, among those of one day for
@@ -148,12 +149,16 @@ defmodule TempoDB.Compaction do
     from_packs =
       for pack <- packs, tables = packed[pack.id] do
         size = tables |> Enum.map(& &1.bytes) |> Enum.sum()
+        {first, last} = {Enum.min_by(tables, & &1.min_ts), Enum.max_by(tables, & &1.max_ts)}
+
         %{id: pack.id, bytes: size, tables: tables, key: key(tables, keep), pack: pack}
+        |> Map.merge(%{min_ts: first.min_ts, max_ts: last.max_ts})
       end
 
     from_files =
       for %{id: id, bytes: size} = table <- alone, Pack.small?(size) do
         %{id: id, bytes: size, tables: [table], key: key([table], keep), pack: nil}
+        |> Map.merge(Map.take(table, [:min_ts, :max_ts]))
       end
 
     from_packs ++ from_files
@@ -183,7 +188,7 @@ defmodule TempoDB.Compaction do
       )
 
   defp crowded(groups, options) do
-    Enum.find_value(groups, &if(length(&1) >= @crowded, do: pick_files(&1, options, true)))
+    Enum.find_value(groups, &if(length(&1) >= @crowded, do: pick_files(&1, options, false)))
   end
 
   defp large?(table), do: table.pack == nil and not Pack.small?(table.bytes)
@@ -206,35 +211,60 @@ defmodule TempoDB.Compaction do
   defp pick_files(files, _, _) when length(files) < 2, do: nil
 
   defp pick_files(files, options, force?) do
-    fitting = files |> Enum.sort_by(&{&1.bytes, &1.id}) |> fit(options)
-
     cond do
-      force? or length(files) >= @crowded -> if length(fitting) >= 2, do: fitting
-      length(files) < options.compact_files -> nil
-      true -> same_size(files, options)
+      # In as few jobs as possible.
+      force? ->
+        files |> in_time() |> neighbours(2, options, fn count, bytes -> {-count, bytes} end)
+
+      # Large files are not written again for each small one.
+      length(files) >= @crowded ->
+        files |> in_time() |> neighbours(2, options, &{&2 / (&1 - 1), -&1})
+
+      length(files) < options.compact_files ->
+        nil
+
+      true ->
+        same_size(files, options)
     end
   end
 
-  # Each class of size is eight times the one before.
+  # Each class of size is eight times the one before. Files of one class with others between them wait until
+  # the day is crowded, as what they are merged into would overlap with those.
   defp same_size(files, options) do
     files
-    |> Enum.group_by(&trunc(:math.log2(max(&1.bytes, 4096)) / 3))
-    |> Enum.sort()
-    |> Enum.find_value(fn {_, files} ->
-      fitting = files |> Enum.sort_by(&{&1.bytes, &1.id}) |> fit(options)
-      if length(fitting) == options.compact_files, do: fitting
-    end)
+    |> in_time()
+    |> Enum.chunk_by(&class/1)
+    |> Enum.sort_by(&class(hd(&1)))
+    |> Enum.find_value(&neighbours(&1, options.compact_files, options, fn _, bytes -> bytes end))
   end
 
-  defp fit(files, options) do
+  defp class(file), do: trunc(:math.log2(max(file.bytes, 4096)) / 3)
+
+  # By the last time, as a few late points move only the first one.
+  defp in_time(files), do: Enum.sort_by(files, &{&1.max_ts, &1.min_ts, &1.bytes, &1.id})
+
+  # Files that follow each other, so that a time is in few files after merging: of all such runs of at least
+  # `least` files the one with the lowest cost, which is told how many files and bytes it has. Or nil.
+  defp neighbours(files, least, options, cost) do
+    runs =
+      for {count, bytes, run} <- runs(files, options),
+          count >= least,
+          do: {cost.(count, bytes), run}
+
+    if runs != [], do: runs |> Enum.min_by(&elem(&1, 0)) |> elem(1)
+  end
+
+  # All runs that fit, as `{count, bytes, files}`.
+  defp runs([], _), do: []
+  defp runs([_ | rest] = files, options), do: runs_from(files, options) ++ runs(rest, options)
+
+  defp runs_from(files, options) do
     files
     |> Enum.take(options.compact_files)
-    |> Enum.reduce_while({[], 0}, fn file, {taken, bytes} ->
-      if bytes + file.bytes <= options.compact_bytes,
-        do: {:cont, {[file | taken], bytes + file.bytes}},
-        else: {:halt, {taken, bytes}}
+    |> Enum.scan({0, 0, []}, fn file, {count, bytes, taken} ->
+      {count + 1, bytes + file.bytes, [file | taken]}
     end)
-    |> elem(0)
+    |> Enum.take_while(fn {_, bytes, _} -> bytes <= options.compact_bytes end)
   end
 
   @doc """

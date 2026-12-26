@@ -447,8 +447,8 @@ defmodule TempoDB.Snapshot do
 
   # Every so many rows of a file, the time of one is kept in memory.
   @step 2048
-  # The times of larger files are not read as a whole.
-  @indexed 1_000_000
+  # Larger files have none, so that it takes little time and at most 64 KiB.
+  @indexed 16_000_000
 
   @doc """
   Between which rows of an open file the times of a range are, as `{:ok, {first, last + 1}}`. There can be up to

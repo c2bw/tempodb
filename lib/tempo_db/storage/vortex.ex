@@ -918,15 +918,30 @@ defmodule TempoDB.Storage.Vortex do
     translate(Vortex.count(plan, timeout: @timeout), nil)
   end
 
-  @doc "The times of every `step`th row of a file."
-  def times(file, rows, step) do
-    with {:ok, table} <-
-           Vortex.collect(Vortex.select(file, ["ts_us"]), [timeout: @timeout] ++ @call),
-         {:ok, times} <- Array.child(table, "ts_us"),
-         {:ok, some} <- Array.take(times, 0..(rows - 1)//step, @call) do
-      Array.to_list(some, @call)
+  @doc "The times of every `step`th row of a file. Reads `steps` of these at once, so that memory does not grow with the file."
+  def times(file, rows, step, steps \\ 256) do
+    plan = Vortex.select(file, ["ts_us"])
+
+    0..(rows - 1)//(step * steps)
+    |> Enum.reduce_while({:ok, []}, fn start, {:ok, parts} ->
+      count = min(step * steps, rows - start)
+
+      with {:ok, table} <-
+             plan
+             |> Vortex.row_range(start, count)
+             |> Vortex.collect([timeout: @timeout] ++ @call),
+           {:ok, times} <- Array.child(table, "ts_us"),
+           {:ok, some} <- Array.take(times, 0..(count - 1)//step, @call),
+           {:ok, part} <- Array.to_list(some, @call) do
+        {:cont, {:ok, [part | parts]}}
+      else
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, parts} -> {:ok, parts |> Enum.reverse() |> Enum.concat()}
+      error -> translate(error, nil)
     end
-    |> translate(nil)
   end
 
   @doc """

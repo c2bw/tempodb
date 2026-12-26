@@ -61,7 +61,7 @@ overlapping ones at once. Beyond `:max_open_segments` the query returns an error
 
 A filter in a scan of Vortex has a cost of its own, about a millisecond. For up to 16,384 rows it is quicker to read
 them by their position and to filter them in memory. To know the position, TempoDB keeps the time of every 2,048th
-row of a file, for files of up to a million rows. It reads those when a range first cuts through the file. For a day
+row of a file, for files of up to 16 million rows. It reads those when a range first cuts through the file. For a day
 of 172,800 points that is about 0.7 KiB. Longer ranges are streamed, with the filter in the scan, which starts and ends
 at those rows.
 
@@ -219,6 +219,12 @@ values. The numbers, and why only the first was built, are in the [benchmarks](h
 
 Backups, and restored and salvaged databases, are complete before they get their name. No tool changes
 its source.
+
+### Neighbours are merged
+
+Of the files of a day, those that follow each other in time are merged. Chosen by size alone, a file of the morning
+could be merged with one of the evening, and a query for noon then read that one too. By the last time of each file, as
+a few late points move only the first one. A little more is written again for it.
 
 ### Points are merged within Vortex
 

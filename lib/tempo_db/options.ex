@@ -41,7 +41,8 @@ defmodule TempoDB.Options do
       `TempoDB.maintain/1`.
     * `:maintenance_interval` - milliseconds between checks for work (60,000), besides those after
       each flush.
-    * `:compact_files` - files of one day and about the same size that are merged at a time (8).
+    * `:compact_files` - files of one day that are merged at a time (8). They are next to each
+      other in time and of about the same size.
     * `:compact_bytes` - the most bytes of files that are merged into one (64 MiB).
 
   ## Bounds

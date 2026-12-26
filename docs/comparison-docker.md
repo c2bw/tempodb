@@ -44,9 +44,21 @@ lowest to the highest of the three:
 
 - **Scans now start and end at the rows of the range**, which TempoDB knew but did not use for more than 16,384 rows. In
   Vortex alone, an hour went from 6.4 to 4.3 ms. Aggregates gained nothing from it and are as before.
-- **15:00 is slower because two files have it.** The two files of that day overlap from 06:22 to 19:06. Merging
-  chooses files by their size and not by their time, so it joins some that are not next to each other. This is not changed
-  yet.
+- **15:00 was slower for two reasons**, and both are changed since. Merging chose files by size alone, so the two files
+  of that day overlapped from 06:22 to 19:06. It now chooses files that follow each other. And files of more than a million
+  rows had no index of times, so a short range in one was searched for in all of it. Now files of up to 16 million have one.
+
+  One day of `eventful`, as merged before and now, both read by the new code, in turns, three times each, in ms. The
+  machine was not idle:
+
+  | | Before | Now |
+  | --- | --- | --- |
+  | 1 minute at 12:00 | 7.3 to 7.4 | 6.4 |
+  | 1 hour at 12:00 | 10.7 to 11.0 | 9.0 to 9.5 |
+  | 1 hour at 15:00 | 9.0 to 10.2 | 5.8 to 6.3 |
+  | 6 hours from 09:00 | 20.2 to 22.9 | 17.8 to 19.6 |
+  | All containers now, at 12:00 | 10.3 to 10.9 | 8.3 to 9.4 |
+  | 1 hour at 03:00, mean by minute of a day, top 10 | | about the same |
 - **It is not mainly the number of containers.** With 200 in place of 50, the same graphs took 1.2 to 1.5 times as long, in one
   run on the busy machine.
 

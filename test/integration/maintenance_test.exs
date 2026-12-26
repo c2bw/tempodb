@@ -43,6 +43,92 @@ defmodule TempoDB.MaintenanceTest do
     assert pick.(crowd, false) == ["1", "2", "3"]
   end
 
+  test "files that are merged follow each other in time" do
+    {:ok, options} = Options.new(path: "x", compact_files: 3, compact_bytes: 1_000_000)
+
+    # Each is an hour, and `more` can say otherwise.
+    segment = fn n, bytes, more ->
+      times = [min_ts: n * 100, max_ts: n * 100 + 99]
+      struct(Segment, [id: "#{n}", measurement_id: 1, day: 0, bytes: bytes] ++ times ++ more)
+    end
+
+    pick = fn segments, force? ->
+      (Compaction.pick(Enum.shuffle(segments), [], options, fn _ -> 1 end, force?) || [])
+      |> Enum.map(&String.to_integer(&1.id))
+      |> Enum.sort()
+    end
+
+    # The smallest ones are at both ends of the day, with others between them.
+    ends =
+      for {n, bytes} <- [{1, 5_000}, {2, 6_000}, {3, 6_000}, {4, 5_500}, {5, 5_000}],
+          do: segment.(n, bytes, [])
+
+    assert pick.(ends, false) in [[1, 2, 3], [3, 4, 5]]
+
+    # Not over a larger one, unless the day is crowded or this is asked for.
+    split =
+      for {n, bytes} <- [{1, 5_000}, {2, 5_000}, {3, 60_000}, {4, 5_000}],
+          do: segment.(n, bytes, [])
+
+    assert pick.(split, false) == []
+    assert pick.(split, true) == [1, 2, 3]
+    # What is left does not fit into one, and is left alone.
+    assert pick.([segment.(1, 600_000, []), segment.(2, 600_000, [])], true) == []
+
+    apart =
+      for {n, bytes} <- [{1, 600_000}, {2, 1_500_000}, {3, 600_000}], do: segment.(n, bytes, [])
+
+    {:ok, larger} = Options.new(path: "x", compact_files: 3, compact_bytes: 2_000_000)
+    assert Compaction.pick(apart, [], larger, fn _ -> 1 end, true) == nil
+
+    # A few late points do not change which files are next to each other.
+    late = for n <- 1..5, do: segment.(n, 5_000 + 100 * n, if(n == 5, do: [min_ts: 0], else: []))
+    assert pick.(tl(tl(late)), false) == [3, 4, 5]
+
+    # Large files are not written again for each small one that comes.
+    crowd = for n <- 1..16, do: segment.(n, if(n < 14, do: 300_000, else: 5_000), [])
+    assert pick.(crowd, false) == [14, 15, 16]
+  end
+
+  test "after merging, a time is in one file", _ do
+    {:ok, options} = Options.new(path: "x")
+
+    merge = fn merge, segments, force? ->
+      case Compaction.pick(segments, [], options, fn _ -> 1 end, force?) do
+        nil ->
+          segments
+
+        inputs ->
+          assert length(inputs) > 1
+          {first, last} = {Enum.min_by(inputs, & &1.min_ts), Enum.max_by(inputs, & &1.max_ts)}
+          bytes = inputs |> Enum.map(& &1.bytes) |> Enum.sum()
+          assert bytes <= options.compact_bytes
+          id = inputs |> Enum.map(& &1.id) |> Enum.max()
+          new = %{first | id: id <> "m", max_ts: last.max_ts, bytes: bytes}
+          merge.(merge, [new | segments -- inputs], force?)
+      end
+    end
+
+    # A day with a flush each five minutes, of several sizes.
+    for bytes <- [20_000, 250_000, 4_000_000] do
+      segments =
+        Enum.reduce(1..288, [], fn n, segments ->
+          size = bytes + div(bytes * :rand.uniform(300), 1000)
+          times = [min_ts: n * 300, max_ts: n * 300 + 299]
+          new = struct(Segment, [id: "#{n}", measurement_id: 1, day: 0, bytes: size] ++ times)
+          merge.(merge, [new | segments], false)
+        end)
+
+      # Small files are chosen without the large ones, as they can have many measurements. So where one
+      # small one is left behind, a time can be in two.
+      most = if bytes == 250_000, do: 2, else: 1
+
+      for segments <- [segments, merge.(merge, segments, true)], n <- 1..288 do
+        assert Enum.count(segments, &(&1.min_ts <= n * 300 and n * 300 <= &1.max_ts)) in 1..most
+      end
+    end
+  end
+
   test "merging keeps every point and its order, while readers and writers go on", %{tmp_dir: dir} do
     {:ok, db} = TempoDB.open(dir, maintenance: :manual, compact_files: 4)
     :rand.seed(:exsss, {1, 2, 3})
