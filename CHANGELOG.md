@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.1
+
+**Update from 0.1.0 because of the first fix.** Make a `TempoDB.backup/2` before: 0.1.0 cannot read rollups that this
+version wrote.
+
+### Fixed
+
+- A query at the moment when a flush was committed could find the flushed points twice, in memory and in the new file.
+  Counts and sums were then too high, and other queries returned points twice or failed with `:key_exists`. What was
+  stored was always right.
+
+### Changed
+
+- **Rollups answer `:increase`**, so rates of counters over long ranges are faster, and stay after the points have expired.
+  This about doubles what rollups need on disk. A rollup from 0.1.0 gets increases for a day when a new point comes to
+  it. Until then such queries read the points. See `TempoDB.Rollups`.
+- A refresh of a rollup only sums up the windows from the first new point to the last, and copies the others.
+- Small files that are merged now follow each other in time, so that a query for a short range reads fewer of them.
+- Queries for a short range read less of files with over a million rows.
+- A file of expired points can stay a little longer, while an older point waits for a rollup.
+- Needs Vortex 0.1.8.
+
 ## 0.1.0
 
 The first release.
@@ -15,7 +37,7 @@ The first release.
 - **Schemas that grow**: points may bring new tags and fields. `:schema_changes` can forbid it.
 - **Retention and merging**: points expire, and small files are merged, on their own or with `maintain/1`.
   `expire/1` only deletes what has expired.
-- **Rollups** that queries use on their own when the answer is the same, also for `:increase`, and that can outlive the points.
+- **Rollups** that queries use on their own when the answer is the same, and that can outlive the points.
 - **Export and import** of Vortex files, for DuckDB and other programs.
 - **Backups** of an open database with `backup/2`, and `restore/2`. `TempoDB.Offline` lists, verifies and salvages a
   database that is not open.
