@@ -741,16 +741,16 @@ defmodule TempoDB.Coordinator do
         {next, []}
       end
 
-    case commit(state, next, staged) do
+    # Readers see the new files and the end of the buffer at once, or they would find its points twice.
+    settle = &%{&1 | frozen: nil, retired: [buffer | &1.retired]}
+    flushed = &flush_event(state, length(Tables.segments(staged)), &1)
+
+    case commit(state, next, staged, settle) do
       {:ok, state} ->
-        flush_event(state, length(Tables.segments(staged)), :ok)
+        flushed.(:ok)
         if expired != [], do: emit_retention(state, expired)
 
-        state =
-          %{state | frozen: nil, retired: [buffer | state.retired]}
-          |> solved(:flush)
-          |> publish_epoch()
-          |> drop_retired()
+        state = state |> solved(:flush) |> drop_retired()
 
         {done, waiting} =
           Enum.split_with(state.waiters, fn {_, seq} -> seq <= next.checkpoint end)
@@ -770,7 +770,8 @@ defmodule TempoDB.Coordinator do
   end
 
   # Makes a manifest the current one, on disk and then for new readers.
-  defp commit(state, next, staged) do
+  # `settle` changes the state in the same step.
+  defp commit(state, next, staged, settle \\ & &1) do
     # Only measurements that the manifest knows can have a floor there.
     known = Map.new(next.schemas, &{&1.id, true})
     floors = Map.filter(state.floors, fn {id, _} -> is_map_key(known, id) end)
@@ -817,6 +818,7 @@ defmodule TempoDB.Coordinator do
              retired_handles: evicted_handles ++ state.retired_handles,
              synced_dirs: synced_dirs
          }
+         |> settle.()
          |> publish_epoch()
          |> reclaim_files()}
 
