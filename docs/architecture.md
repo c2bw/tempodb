@@ -62,7 +62,8 @@ overlapping ones at once. Beyond `:max_open_segments` the query returns an error
 A filter in a scan of Vortex has a cost of its own, about a millisecond. For up to 16,384 rows it is quicker to read
 them by their position and to filter them in memory. To know the position, TempoDB keeps the time of every 2,048th
 row of a file, for files of up to a million rows. It reads those when a range first cuts through the file. For a day
-of 172,800 points that is about 0.7 KiB. Longer ranges are streamed, with the filter in the scan.
+of 172,800 points that is about 0.7 KiB. Longer ranges are streamed, with the filter in the scan, which starts and ends
+at those rows.
 
 Backwards, reading starts with 2,048 rows and takes four times as many whenever none of them is wanted, up to 32,768.
 

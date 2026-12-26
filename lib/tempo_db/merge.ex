@@ -255,12 +255,12 @@ defmodule TempoDB.Merge do
           Snapshot.close(snapshot, file)
           through(read, %{part: part, at: 0, segment: segment}, previous)
 
-        :too_large ->
+        {:too_large, rows} ->
           whole? = whole_segment?(filter, segment)
 
           with {:ok, cursor} <-
                  file
-                 |> Adapter.cursor(filter, read.view, read.batch, whole?)
+                 |> Adapter.cursor(filter, read.view, read.batch, whole?, rows)
                  |> Snapshot.opened(snapshot),
                do: forwards(read, %{file: file, cursor: cursor, segment: segment}, previous)
 
@@ -314,13 +314,19 @@ defmodule TempoDB.Merge do
     case Snapshot.between(read.snapshot, segment, file, filter.from, filter.to) do
       {:ok, {low, high}} when high - low <= read.part ->
         whole? = whole_segment?(filter, segment) and low == 0 and high == segment.rows
-        Adapter.part(file, filter, read.view, low, high - low, whole?)
+
+        # Few rows can still be too large.
+        with :too_large <- Adapter.part(file, filter, read.view, low, high - low, whole?),
+             do: {:too_large, {low, high}}
 
       {:error, _} = error ->
         error
 
-      _ ->
-        :too_large
+      {:ok, rows} ->
+        {:too_large, rows}
+
+      :unknown ->
+        {:too_large, nil}
     end
   end
 

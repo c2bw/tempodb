@@ -66,6 +66,33 @@ defmodule TempoDB.SmallReadTest do
     :ok = TempoDB.close(db)
   end
 
+  test "longer ranges of a large file, with late points and equal times", %{tmp_dir: dir} do
+    db = open(dir)
+
+    late =
+      for i <- 1..60_000//997, do: {"m", @start + div(i, 5) * @second, %{host: "h3"}, %{n: -i}}
+
+    points = write(db, points(0..59_999) ++ late)
+    :ok = TempoDB.flush(db)
+
+    # More rows than are read by their position alone, from and to rows that the index of times knows, and others.
+    for row <- [0, 1, 2047, 2048, 20_481, 40_000],
+        length <- [5_600, 6_827, 20_000],
+        tags <- [%{host: "h3"}, %{host: "rare"}, %{host: "nobody"}],
+        limit <- [nil, 3] do
+      from = @start + div(row, 3) * @second
+      range = [range: {from, from + length * @second}, tags: tags]
+      options = if limit, do: [limit: limit] ++ range, else: range
+      expected = Reference.query(points, "m", options)
+      assert TempoDB.query(db, "m", options) == {:ok, expected}, inspect({row, options})
+
+      {:ok, columns} = TempoDB.columns(db, "m", options)
+      assert columns.fields["n"] == Enum.map(expected, & &1.fields["n"])
+    end
+
+    :ok = TempoDB.close(db)
+  end
+
   test "values that are too large to be read at once", %{tmp_dir: dir} do
     db = open(dir)
     text = String.duplicate("x", 20_000)

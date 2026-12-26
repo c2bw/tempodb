@@ -738,10 +738,15 @@ defmodule TempoDB.Storage.Vortex do
   process. Close it with `close/1`, before its file.
 
   A filter is `%{from, to, tags: [{name, value}], after_seq}`. The file must have those tags. With
-  `after: {time, seq}` it wants only rows behind that one.
+  `after: {time, seq}` it wants only rows behind that one. `rows` is `{first, last + 1}`, if it is known that
+  no wanted row is outside of these, or nil.
   """
-  def cursor(file, filter, view, batch_size, whole? \\ false) do
+  def cursor(file, filter, view, batch_size, whole? \\ false, rows \\ nil) do
     plan = scan(file, filter, view, whole?)
+
+    plan =
+      with {low, high} <- rows, do: Vortex.row_range(plan, low, high - low), else: (_ -> plan)
+
     translate(Scan.cursor(plan, batch_size: batch_size, max_bytes: @cursor_bytes), nil)
   end
 
