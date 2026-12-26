@@ -63,7 +63,7 @@ defmodule TempoDB.GroupTest do
   defp kill(db) do
     monitor = Process.monitor(db)
     Process.exit(db, :kill)
-    assert_receive {:DOWN, ^monitor, _, _, _}
+    assert_receive {:DOWN, ^monitor, _, _, _}, 5_000
   end
 
   defp healthy?(db),

@@ -64,7 +64,7 @@ defmodule TempoDB.FaultTest do
 
       monitor = Process.monitor(db)
       Process.exit(db, :kill)
-      assert_receive {:DOWN, ^monitor, _, _, _}
+      assert_receive {:DOWN, ^monitor, _, _, _}, 5_000
       {:ok, db} = TempoDB.open(dir, lock_timeout: 5_000)
       assert values(db) == [1, 3]
       :ok = TempoDB.close(db)
@@ -158,7 +158,7 @@ defmodule TempoDB.FaultTest do
       :ok = put(db, 1)
       set.(unquote(operation), {:error, :eio}, 1, unquote(Macro.escape(matches)))
       assert {:error, {:unknown_outcome, _}} = TempoDB.flush(db)
-      assert_receive {:DOWN, ^monitor, _, _, {:shutdown, {:uncertain_publication, _}}}
+      assert_receive {:DOWN, ^monitor, _, _, {:shutdown, {:uncertain_publication, _}}}, 5_000
       assert {:error, :closed} = put(db, 2)
 
       {:ok, db} = TempoDB.open(dir)

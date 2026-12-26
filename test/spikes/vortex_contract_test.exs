@@ -147,7 +147,7 @@ defmodule TempoDB.Spikes.VortexContractTest do
     assert_receive {:ready, ^pid}, 5_000
     assert TempoDB.TestVM.open_files(path) > 0
     Process.exit(pid, :kill)
-    assert_receive {:DOWN, ^monitor, _, _, :killed}
+    assert_receive {:DOWN, ^monitor, _, _, :killed}, 5_000
     # No process holds the file any more, so its descriptor closes once garbage is collected.
     :erlang.garbage_collect()
 

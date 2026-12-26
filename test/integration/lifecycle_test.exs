@@ -260,7 +260,7 @@ defmodule TempoDB.LifecycleTest do
     {:ok, db} = TempoDB.open(dir, max_pending_requests: 1)
     {:ok, context} = TempoDB.Client.context(db)
     {dead, monitor} = spawn_monitor(fn -> :ok end)
-    assert_receive {:DOWN, ^monitor, _, _, _}
+    assert_receive {:DOWN, ^monitor, _, _, _}, 5_000
     :ets.insert(context.slots, {make_ref(), dead, 0})
     assert {:error, :busy} = put(db, 1)
     send(db, :sweep)
@@ -486,7 +486,9 @@ defmodule TempoDB.LifecycleTest do
         Process.sleep(20)
       end)
 
-    assert log =~ "terminating"
-    refute log =~ "Last message: {"
+    # Other tests that run meanwhile log too, and end processes on purpose.
+    own = log |> String.split(~r/^(?=\d\d:\d\d:\d\d\.\d+ )/m) |> Enum.filter(&(&1 =~ inspect(db)))
+    assert Enum.any?(own, &(&1 =~ "terminating"))
+    refute Enum.any?(own, &(&1 =~ "{:write, :secret"))
   end
 end

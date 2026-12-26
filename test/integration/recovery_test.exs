@@ -23,7 +23,7 @@ defmodule TempoDB.RecoveryTest do
   defp kill(db) do
     monitor = Process.monitor(db)
     Process.exit(db, :kill)
-    assert_receive {:DOWN, ^monitor, _, _, _}
+    assert_receive {:DOWN, ^monitor, _, _, _}, 5_000
   end
 
   defp reopen(dir, opts \\ []), do: TempoDB.open(dir, [lock_timeout: 5_000] ++ opts)

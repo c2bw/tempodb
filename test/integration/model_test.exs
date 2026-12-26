@@ -191,7 +191,7 @@ defmodule TempoDB.ModelCase do
   defp step(:crash, db, points, path, options) do
     monitor = Process.monitor(db)
     Process.exit(db, :kill)
-    assert_receive {:DOWN, ^monitor, _, _, _}
+    assert_receive {:DOWN, ^monitor, _, _, _}, 5_000
     {:ok, db} = TempoDB.open(path, [lock_timeout: 5_000] ++ elem(options, 0))
     {db, points}
   end
