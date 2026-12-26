@@ -1,0 +1,99 @@
+# Containers in TempoDB, DuckDB, SQLite and Postgres
+
+The [dataset of containers](docker-dataset.md), and the questions of graphs about them. One run on one machine, for
+orientation. The [first comparison](comparison.md) has 10 hosts with one value each, and says what is the same for all:
+synced commits, checked answers, prepared statements and warm reads.
+
+    cd bench/compare && mix deps.get
+    MIX_ENV=prod mix run docker.exs ../tmp/docker/eventful-14d                      # about 30 minutes
+    MIX_ENV=prod mix run docker.exs ../tmp/docker/eventful-14d --days 2 --quick     # about 3 minutes
+
+## What to take from it
+
+- **Space: TempoDB is the smallest**, 42 bytes a row of 12 fields and 3 tags, after 58 for DuckDB, 70 for SQLite and
+  187 for Postgres.
+- **One container: SQLite and DuckDB are faster.** 24 hours by minute take TempoDB 24 ms, SQLite 7 ms, DuckDB 11 ms and
+  Postgres 63 ms. One hour takes TempoDB 11 ms, the slowest here, and SQLite 0.4 ms.
+- **All containers over a day: TempoDB is far ahead of SQLite and Postgres**, 52 ms after about 2 s, and behind DuckDB
+  with 21 ms. An index on time alone could help SQLite, and was not tried.
+- **A dashboard during writes** takes TempoDB 83 ms, DuckDB 24 ms, SQLite 28 ms and Postgres 101 ms. It asks three
+  questions one after the other.
+- **Writing a round of 200 samples**: TempoDB and Postgres are the fastest in the median, 5.5 and 6.4 ms. The longest
+  write of SQLite took 952 ms.
+- **Loading**: 107,000 rows/s, close to Postgres, after 136,000 for DuckDB. Merging takes another 19 s.
+
+SQLite and Postgres have the tags in a table of their own, as one would do there. With the ID of 64 characters in each
+row they would be larger.
+
+## Why a short graph of one container is not faster
+
+Measured apart, with 2 days in 4 files, medians of 21:
+
+| | |
+| --- | --- |
+| One minute of one container | 18 ms |
+| One hour of the same | 13 to 36 ms, by time of day and run |
+| Mean of one hour, one container | 11.2 ms |
+| Mean of one hour, all containers | 11.2 ms |
+| Vortex alone, one hour of one container: time and CPU | 7.3 ms |
+| Vortex alone, the same with the sequence and all three tags | 14.0 ms |
+
+- **There is a floor that does not depend on how much is asked for.** A minute costs about as much as an hour, and the
+  mean of one container as much as that of all.
+- **It is not mainly the number of containers.** With 200 in place of 50, the same graphs took 1.2 to 1.5 times as long.
+- **Reading the sequence and the tags doubles the time in Vortex**, though the query has already fixed the container.
+- What else happens between Vortex and the result was not measured.
+
+## Results
+
+- 2026-12-26 15:07:36Z, `eventful` e7fdd73bcfd7, 200 containers, 13 days, 22455693 rows of 12 fields
+- 24 threads, Elixir 1.20.2, OTP 29
+- Times are p50 / p95. All gave the same answers to 541 queries.
+
+- **TempoDB**: defaults, one measurement with three tags
+- **DuckDB**: 8 threads, one table with the tags as text, which it compresses, no index
+- **SQLite**: WAL, `synchronous=FULL`, 256 MiB cache, tags in a table of their own, `PRIMARY KEY (series, ts) WITHOUT ROWID`
+- **Postgres 17**: in a container, 1 GB `shared_buffers`, `synchronous_commit=on`, tags in a table of their own, `PRIMARY KEY (series, ts)` and BRIN on `ts`. Large batches through `COPY`
+
+### Loading and space
+
+| Database | Rows a second | Merging, statistics, checkpoint | Bytes a row |
+| --- | --- | --- | --- |
+| TempoDB | 106,599 | 18827 ms | 41.9 |
+| DuckDB | 136,459 | 41.2 ms | 58.2 |
+| SQLite | 66,950 | 15053 ms | 70.4 |
+| Postgres 17 | 108,846 | 5783 ms | 187.1 |
+
+### One container
+
+| Database | 1 h, points | 24 h by minute | All days by 15 min | Rates, 24 h by 5 min |
+| --- | --- | --- | --- | --- |
+| TempoDB | 10.8 ms / 19.7 ms | 24.0 ms / 34.7 ms | 108 ms / 131 ms | 72.3 ms / 119 ms |
+| DuckDB | 2.89 ms / 3.83 ms | 10.7 ms / 13.5 ms | 46.6 ms / 58.7 ms | 22.1 ms / 27.8 ms |
+| SQLite | 0.44 ms / 0.75 ms | 7.46 ms / 12.3 ms | 87.6 ms / 145 ms | 28.5 ms / 31.0 ms |
+| Postgres 17 | 4.79 ms / 6.69 ms | 62.8 ms / 88.9 ms | 774 ms / 902 ms | 63.8 ms / 84.2 ms |
+
+### All containers
+
+| Database | Now | Busiest 10 of 1 h | Nodes, 24 h by 5 min |
+| --- | --- | --- | --- |
+| TempoDB | 11.4 ms / 16.6 ms | 6.33 ms / 9.73 ms | 51.8 ms / 64.2 ms |
+| DuckDB | 6.97 ms / 10.0 ms | 5.31 ms / 5.99 ms | 20.7 ms / 60.0 ms |
+| SQLite | 3.52 ms / 5.64 ms | 11.3 ms / 17.4 ms | 1800 ms / 2180 ms |
+| Postgres 17 | 10.2 ms / 23.5 ms | 90.7 ms / 109 ms | 2277 ms / 2636 ms |
+
+### A dashboard while samples are written
+
+| Database | Dashboard | Seen | Write of 200 samples | Longest |
+| --- | --- | --- | --- | --- |
+| TempoDB | 82.8 ms / 114 ms | 251 | 5.51 ms / 15.0 ms | 51.7 ms |
+| DuckDB | 23.5 ms / 29.3 ms | 837 | 9.04 ms / 11.5 ms | 13.5 ms |
+| SQLite | 28.4 ms / 42.1 ms | 652 | 14.7 ms / 258 ms | 952 ms |
+| Postgres 17 | 101 ms / 150 ms | 196 | 6.38 ms / 8.71 ms | 16.8 ms |
+
+## What it does not show
+
+- One run. The short run with one day gave TempoDB higher times for one container, 37 ms for an hour. Why is not known.
+- `eventful` has invented restarts, outages and late samples.
+- Live writes are 100 times as fast as real ones, for 20 seconds, with one dashboard.
+- Rollups of TempoDB, summary tables of the others, cold reads and memory.

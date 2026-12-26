@@ -18,8 +18,14 @@ defmodule Compare.Postgres do
   def open(_dir),
     do: start(["CREATE TABLE cpu (ts bigint NOT NULL, host text NOT NULL, usage float8)"])
 
+  @indexes [
+    "CREATE INDEX cpu_host_ts ON cpu (host, ts)",
+    "CREATE INDEX cpu_ts ON cpu USING brin (ts)",
+    "CREATE TABLE cpu_hourly (ts bigint, host text, points bigint, total float8, low float8, high float8, PRIMARY KEY (ts, host))"
+  ]
+
   @doc "Starts a server. `tables` is the SQL that makes the table of points."
-  def start(tables) do
+  def start(tables, more \\ @indexes) do
     id = "tempodb-compare-#{System.pid()}-#{System.unique_integer([:positive])}"
     password = Base.encode16(:crypto.strong_rand_bytes(16))
 
@@ -47,13 +53,7 @@ defmodule Compare.Postgres do
     # with more of them most calls would pay for that.
     pool = connect(options, 1)
 
-    for sql <-
-          tables ++
-            [
-              "CREATE INDEX cpu_host_ts ON cpu (host, ts)",
-              "CREATE INDEX cpu_ts ON cpu USING brin (ts)",
-              "CREATE TABLE cpu_hourly (ts bigint, host text, points bigint, total float8, low float8, high float8, PRIMARY KEY (ts, host))"
-            ],
+    for sql <- tables ++ more,
         do: Postgrex.query!(pool, sql, [])
 
     %{pool: pool, id: id, options: options, statements: :ets.new(:statements, [:public])}
@@ -134,7 +134,8 @@ defmodule Compare.Postgres do
     GenServer.stop(many.pool)
   end
 
-  defp run(db, sql, params) do
+  @doc "Runs a statement, which is prepared the first time."
+  def run(db, sql, params) do
     query =
       case :ets.lookup(db.statements, sql) do
         [{_, query}] ->
