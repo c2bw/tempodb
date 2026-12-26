@@ -79,7 +79,6 @@ defmodule TempoDB.Spikes.VortexContractTest do
   test "columns and predicates come from strings, with an unselected predicate column",
        %{tmp_dir: dir} do
     path = sequence_file(dir, 20_000)
-    atoms = :erlang.system_info(:atom_count)
 
     Vortex.with_file!(path, fn file ->
       predicate =
@@ -95,11 +94,11 @@ defmodule TempoDB.Spikes.VortexContractTest do
       assert {:error, %Vortex.Error{}} =
                file |> Vortex.filter(Expr.gt(Expr.col(unknown), 1)) |> Vortex.collect()
 
-      assert_raise ArgumentError, fn -> String.to_existing_atom(unknown) end
+      # Names must not become atoms, of which there can only be so many. Their number says nothing here, as tests
+      # that run at the same time load modules.
+      for name <- ["odd name", unknown],
+          do: assert_raise(ArgumentError, fn -> String.to_existing_atom(name) end)
     end)
-
-    # Loading modules may add a few atoms, column names must not.
-    assert :erlang.system_info(:atom_count) - atoms < 500
   end
 
   test "streams keep file order, with and without a filter", %{tmp_dir: dir} do
