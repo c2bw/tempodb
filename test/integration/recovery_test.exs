@@ -168,7 +168,8 @@ defmodule TempoDB.RecoveryTest do
             "",
             binary_part(whole, 0, 5),
             "x" <> whole,
-            String.replace_suffix(whole, :binary.part(whole, byte_size(whole), -1), "?")
+            binary_part(whole, 0, byte_size(whole) - 1) <>
+              <<Bitwise.bxor(:binary.last(whole), 1)>>
           ] do
         if bytes, do: File.write!(path, bytes), else: File.rm!(path)
         assert {:error, {:corrupt_root, _}} = TempoDB.open(dir), "#{file}: #{inspect(bytes)}"
