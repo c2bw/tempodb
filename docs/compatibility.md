@@ -51,7 +51,7 @@ Two dependencies have precompiled native libraries:
 
 | Library | Tested | Used for |
 | --- | --- | --- |
-| Vortex | 0.1.7, NIF 2.16 | All files with data |
+| Vortex | 0.1.8, NIF 2.16 | All files with data |
 | Downsampler | 0.2.1 | Queries with `:downsample` only. Needs glibc 2.34 or later, or musl. Without the library these queries return `:native_unavailable` |
 
 ## Limits

@@ -1,6 +1,6 @@
 defmodule TempoDB.Storage.Vortex do
   @moduledoc false
-  # The only module that calls Vortex. Checked against release 0.1.7 by
+  # The only module that calls Vortex. Checked against release 0.1.8 by
   # test/spikes/vortex_contract_test.exs.
   #
   # Columns are `ts_us` and `seq`, then `tag:<name>` and `field:<name>`. The prefixes are the whole

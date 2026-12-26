@@ -31,7 +31,7 @@ defmodule TempoDB.MixProject do
 
   defp deps do
     [
-      {:vortex, "~> 0.1.7"},
+      {:vortex, "~> 0.1.8"},
       {:downsampler, "~> 0.2.1"},
       {:telemetry, "~> 1.3"},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
