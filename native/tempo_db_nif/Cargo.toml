@@ -1,0 +1,23 @@
+[package]
+name = "tempo_db_nif"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rustler = { version = "=0.38.0", default-features = false, features = ["nif_version_2_16"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+
+[workspace]

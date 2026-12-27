@@ -1,0 +1,244 @@
+defmodule TempoDB.FitTest do
+  @moduledoc "The native way to fit a batch gives what the one in Elixir gives, to the last byte."
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  alias TempoDB.{Fit, Native, Options, Schema}
+
+  # Without the library there is nothing to compare.
+  if System.get_env("TEMPO_DB_NATIVE") == "false", do: @moduletag(:skip)
+
+  @i64 0x7FFFFFFFFFFFFFFF
+  @last DateTime.to_unix(~U[9999-12-31 23:59:59.999999Z], :microsecond)
+  @first DateTime.to_unix(~U[-9999-01-01 00:00:00.000000Z], :microsecond)
+
+  @schemas %{
+    1 => %Schema{id: 1, measurement: "cpu", version: 1, tags: ["host"], fields: [{"v", :float64}]},
+    # In the order in which they came, not that of the names.
+    7 => %Schema{
+      id: 7,
+      measurement: "wide é",
+      version: 3,
+      tags: ["z", "a"],
+      fields: [{"s", :string}, {"i", :int64}, {"b", :boolean}, {"f", :float64}]
+    },
+    0xFFFFFFFF => %Schema{
+      id: 0xFFFFFFFF,
+      measurement: "bare",
+      version: 2,
+      tags: [],
+      fields: [{"i", :int64}]
+    }
+  }
+  @ids Map.new(@schemas, fn {id, schema} -> {schema.measurement, id} end)
+
+  defp options(more \\ []) do
+    test = self()
+
+    clock = fn ->
+      send(test, :clock)
+      1_000
+    end
+
+    {:ok, options} = Options.new([path: "/tmp/unused", clock: clock] ++ more)
+    options
+  end
+
+  defp clocks(count \\ 0) do
+    receive do
+      :clock -> clocks(count + 1)
+    after
+      0 -> count
+    end
+  end
+
+  # Both results, which must be equal, also in the times that the clock was asked.
+  defp fit(entries, options \\ options()) do
+    clocks()
+    wanted = Fit.elixir(entries, @ids, @schemas, options)
+    asked = clocks()
+    found = Fit.native(entries, @ids, @schemas, options)
+
+    case wanted do
+      # The time that comes with it only saves asking the clock again, which Elixir does at times.
+      {:fallback, _} -> assert {:fallback, _} = found
+      _ -> assert bytes(found) == bytes(wanted)
+    end
+
+    assert clocks() == asked
+    assert asked <= 1
+    found
+  end
+
+  # `==` would take 1 for 1.0, and 0.0 for -0.0.
+  defp bytes(term), do: :erlang.term_to_binary(term, [:deterministic])
+
+  defp cpu(tags, fields, time \\ 5), do: {"cpu", fields, [tags: tags, timestamp: time]}
+
+  test "the library is there" do
+    assert Native.status() == :ok
+  end
+
+  describe "batches that fit" do
+    test "of one series, with equal, late and extreme times" do
+      times = [5, 5, -7, @first, @last, 0]
+      entries = for t <- times, do: cpu(%{"host" => "a"}, %{"v" => t / 7}, t)
+      assert {:fitted, 6, bytes, %{1 => 1}, payload, %{1 => @first}, rows} = fit(entries)
+      assert bytes == 6 * (240 + 48 + 1)
+      assert byte_size(payload) == 2 + 6 * (4 + 8 + 4 + 1 + 9)
+      assert Enum.map(rows, &elem(&1, 1)) == times
+    end
+
+    test "with values at the limits of their types" do
+      for {s, i, b, f} <- [
+            {"", @i64, true, -0.0},
+            {"é\0", -@i64 - 1, false, 1.7976931348623157e308},
+            {nil, nil, nil, nil},
+            {"\u{10FFFF}", 0, true, 5.0e-324}
+          ] do
+        fields = %{"s" => s, "i" => i, "b" => b, "f" => f}
+        opts = [timestamp: 1, tags: %{"a" => "", "z" => "ü"}]
+
+        assert {:fitted, 1, _, %{7 => 3}, _, _, [{7, 1, {"ü", ""}, {^s, ^i, ^b, _}}]} =
+                 fit([{"wide é", fields, opts}])
+      end
+    end
+
+    test "without tags or a time, which the clock gives once" do
+      bare = %{"i" => 1}
+      entries = [{"bare", bare}, {"bare", bare, []}, {"bare", bare, [timestamp: 3]}]
+
+      entries =
+        entries ++ [{"bare", bare, [tags: %{}]}, {"cpu", %{"v" => 1.0}, tags: %{"host" => "h"}}]
+
+      assert {:fitted, 5, _, _, _, %{0xFFFFFFFF => 3, 1 => 1_000}, _} = fit(entries)
+    end
+
+    test "with strings that are parts of others" do
+      <<_::binary-3, part::binary-5, _::binary>> = String.duplicate("abcdefgh", 100)
+
+      assert {:fitted, 1, _, _, _, _, [{_, _, {^part}, _}]} =
+               fit([cpu(%{"host" => part}, %{"v" => nil})])
+    end
+  end
+
+  describe "everything else is left to the slower way" do
+    test "whatever is wrong, at any place in the batch" do
+      good = cpu(%{"host" => "a"}, %{"v" => 1.0})
+      tags = %{"host" => "a"}
+      v = %{"v" => 1.0}
+
+      wrong = [
+        # An integer is not a float, and a float not an integer.
+        cpu(tags, %{"v" => 1}),
+        {"bare", %{"i" => 1.0}, [timestamp: 1]},
+        {"bare", %{"i" => @i64 + 1}, [timestamp: 1]},
+        {"bare", %{"i" => -@i64 - 2}, [timestamp: 1]},
+        {"bare", %{"i" => true}, [timestamp: 1]},
+        cpu(tags, %{"v" => "1.0"}),
+        cpu(tags, %{"v" => :nope}),
+        cpu(tags, %{v: 1.0}),
+        cpu(tags, %{"v" => 1.0, "w" => 1.0}),
+        cpu(tags, %{"w" => 1.0}),
+        cpu(tags, %{}),
+        cpu(tags, [{"v", 1.0}]),
+        cpu(tags, %URI{}),
+        cpu(%{"host" => <<255>>}, v),
+        # Half of a pair of UTF-16.
+        cpu(%{"host" => <<0xED, 0xA0, 0x80>>}, v),
+        cpu(%{"host" => <<1::7>>}, v),
+        cpu(%{"host" => :a}, v),
+        cpu(%{"host" => nil}, v),
+        cpu(%{host: "a"}, v),
+        cpu(%{}, v),
+        cpu(%{"host" => "a", "x" => "b"}, v),
+        cpu([{"host", "a"}], v),
+        cpu(nil, v),
+        cpu(tags, v, 1.0),
+        cpu(tags, v, nil),
+        cpu(tags, v, @last + 1),
+        cpu(tags, v, @first - 1),
+        cpu(tags, v, 2 ** 80),
+        cpu(tags, v, ~U[2024-01-01 00:00:00Z]),
+        {:cpu, v, [tags: tags, timestamp: 1]},
+        {"none", v, [tags: tags, timestamp: 1]},
+        {<<1::3>>, v, [timestamp: 1]},
+        {"cpu", v, [tags: tags, tags: tags, timestamp: 1]},
+        {"cpu", v, [tags: tags, timestamp: 1, more: 1]},
+        {"cpu", v, [tags: tags, other: 1]},
+        {"cpu", v, [{:tags, tags} | :x]},
+        {"cpu", v, [:tags]},
+        {"cpu", v, [{:tags, tags, 1}]},
+        {"cpu", v, %{tags: tags}},
+        {"cpu", v, nil},
+        {"cpu"},
+        {"cpu", v, [], []},
+        {},
+        [],
+        :x,
+        nil
+      ]
+
+      for bad <- wrong, entries <- [[bad], [good, bad], [good, bad, good]] do
+        assert {:fallback, _} = fit(entries)
+      end
+
+      assert {:fallback, nil} = fit([good | :x])
+      assert {:fallback, nil} = fit(:x)
+    end
+
+    test "batches and strings beyond the limits" do
+      options = options(max_batch_points: 3, max_string_bytes: 4)
+      entry = cpu(%{"host" => "1234"}, %{"v" => 1.0})
+      assert {:fitted, 3, _, _, _, _, _} = fit([entry, entry, entry], options)
+      assert {:fallback, nil} = fit([entry, entry, entry, entry], options)
+      assert {:fallback, nil} = fit([cpu(%{"host" => "12345"}, %{"v" => 1.0})], options)
+    end
+
+    test "a clock that gives no time" do
+      for now <- [nil, 1.5, @last + 1, 2 ** 70] do
+        options = %{options() | clock: fn -> now end}
+        assert {:fallback, _} = Fit.native([{"bare", %{"i" => 1}}], @ids, @schemas, options)
+      end
+    end
+  end
+
+  # Nearly always right, so that whole batches fit, and sometimes not.
+  defp mostly(good, bad), do: frequency([{400, good}, {1, bad}])
+  defp text, do: one_of([string(:ascii, max_length: 20), string(:printable, max_length: 20)])
+  defp or_nil(data), do: frequency([{5, data}, {1, constant(nil)}])
+
+  defp entry do
+    gen all(
+          measurement <- mostly(member_of(["cpu", "wide é", "bare"]), constant("none")),
+          schema = @schemas[@ids[measurement]] || @schemas[1],
+          tags <- fixed_map(Map.new(schema.tags, &{&1, mostly(text(), binary(max_length: 9))})),
+          fields <-
+            fixed_map(
+              Map.new(schema.fields, fn {name, type} ->
+                {name, mostly(or_nil(value(type)), resize(term(), 10))}
+              end)
+            ),
+          time <- mostly(integer(@first..@last), one_of([float(), constant(@last + 1)])),
+          opts <-
+            frequency([
+              {8, constant(tags: tags, timestamp: time)},
+              {4, constant(timestamp: time, tags: tags)},
+              {1, constant(tags: tags)}
+            ])
+        ) do
+      {measurement, fields, opts}
+    end
+  end
+
+  defp value(:float64), do: float()
+  defp value(:string), do: text()
+  defp value(:boolean), do: boolean()
+  defp value(:int64), do: one_of([integer(), integer((-@i64 - 1)..@i64)])
+
+  property "random batches give the same in both ways" do
+    check all(entries <- list_of(entry(), max_length: 60), max_runs: 150) do
+      fit(entries)
+    end
+  end
+end

@@ -13,3 +13,5 @@ erl_crash.dump
 /bench/docker/_build/
 /bench/docker/deps/
 /bench/docker/tmp/
+/priv/native/
+/native/*/target/

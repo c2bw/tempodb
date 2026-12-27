@@ -32,6 +32,7 @@ defmodule TempoDB.MixProject do
   defp deps do
     [
       {:vortex, "~> 0.1.8"},
+      {:rustler, "~> 0.38.0", runtime: false},
       {:downsampler, "~> 0.2.1"},
       {:telemetry, "~> 1.3"},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
@@ -43,7 +44,8 @@ defmodule TempoDB.MixProject do
     [
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url},
-      files: ~w(lib mix.exs .formatter.exs README.md CHANGELOG.md LICENSE
+      files: ~w(lib native/tempo_db_nif/src native/tempo_db_nif/Cargo.toml
+           native/tempo_db_nif/Cargo.lock mix.exs .formatter.exs README.md CHANGELOG.md LICENSE
            docs/architecture.md docs/compatibility.md docs/storage-format.md
            docs/troubleshooting.md)
     ]
