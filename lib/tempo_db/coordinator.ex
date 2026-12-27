@@ -1319,8 +1319,8 @@ defmodule TempoDB.Coordinator do
 
     frozen =
       if state.frozen do
-        %{table: t, cache: c, last_seq: s} = state.frozen.buffer
-        {t, c, s}
+        %{table: table, last_seq: last_seq} = state.frozen.buffer
+        {table, last_seq}
       end
 
     snapshot_epoch = %{
@@ -1332,7 +1332,6 @@ defmodule TempoDB.Coordinator do
       handles: state.handles,
       lent: state.lent,
       active_table: state.active.table,
-      active_cache: state.active.cache,
       frozen: frozen,
       ids: state.ids,
       schemas: state.schemas,

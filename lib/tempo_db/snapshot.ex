@@ -164,15 +164,7 @@ defmodule TempoDB.Snapshot do
               not Segment.excludes?(s, Map.fetch!(schemas, s.schema_version).tags, plan.tags)
           end)
 
-        {tables, caches} =
-          case e.frozen do
-            nil ->
-              {[{e.active_table, seq}], %{e.active_table => e.active_cache}}
-
-            {f_table, f_cache, f_seq} ->
-              {[{e.active_table, seq}, {f_table, f_seq}],
-               %{e.active_table => e.active_cache, f_table => f_cache}}
-          end
+        tables = [{e.active_table, seq} | List.wrap(e.frozen)]
 
         {:ok,
          %{
@@ -190,7 +182,6 @@ defmodule TempoDB.Snapshot do
            handles: e.handles,
            lent: lent,
            tables: tables,
-           caches: caches,
            readers: readers,
            options: options,
            lease: lease,

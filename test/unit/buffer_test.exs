@@ -205,6 +205,193 @@ defmodule TempoDB.BufferTest do
     end
   end
 
+  # As `EtsBuffer.sums/4` returns them.
+  defp sums(tables, ranges, query, max) do
+    with {:ok, windows, groups, fields} <- Buffer.sums(tables, ranges, query, max) do
+      keys = Enum.zip(windows, groups)
+      assert Enum.uniq(keys) == keys
+
+      columns =
+        for field <- fields,
+            do: Enum.zip_with(Keyword.values(field), &Map.new(Enum.zip(query.stats, &1)))
+
+      rows =
+        if columns == [], do: Enum.map(keys, fn _ -> [] end), else: Enum.zip_with(columns, & &1)
+
+      {:ok, Map.new(Enum.zip(keys, rows))}
+    end
+  end
+
+  defp interval do
+    member_of([
+      nil,
+      1,
+      7_000_000,
+      @minute,
+      5 * @minute,
+      60 * @minute,
+      7 * @minute,
+      1440 * @minute,
+      @i64
+    ])
+  end
+
+  defp stats do
+    # The planner only takes numbers for others than the count.
+    one_of([
+      tuple({constant([:count]), list_of(member_of([0, 1, 2, 3, 4]), max_length: 3)}),
+      tuple(
+        {member_of([[:count, :sum], [:count, :min, :max], [:count, :max, :sum, :min]]),
+         list_of(member_of([0, 1, 4]), min_length: 1, max_length: 3)}
+      )
+    ])
+  end
+
+  property "sums are those of adding up row by row, to the last bit" do
+    check all(
+            # Two buffers, as while a flush is under way, with the same tag values in another order.
+            first <- batches(),
+            second <- batches(),
+            asks <-
+              list_of(
+                fixed_map(%{
+                  interval: interval(),
+                  tags: member_of([[], [0], [2], [2, 0], [0, 1, 2]]),
+                  wanted: member_of([[], [], [{0, "x"}], [{0, "y"}, {1, "é"}], [{0, "none"}]]),
+                  stats: stats(),
+                  ranges: list_of(tuple({time(), time()}), min_length: 1, max_length: 3),
+                  seen: tuple({integer(0..100), integer(50..100)}),
+                  max: member_of([1, 3, 1_000, 1_000, 1_000])
+                }),
+                length: 12
+              ),
+            max_runs: 200
+          ) do
+      buffers = [both(first), both(second)]
+
+      for ask <- asks do
+        {stats, fields} = ask.stats
+        query = Map.merge(ask, %{id: 1, stats: stats, fields: fields})
+
+        tables = fn at ->
+          for {pair, seen} <- Enum.zip(buffers, Tuple.to_list(ask.seen)),
+              do: {elem(pair, at).table, div(elem(pair, 0).rows * seen, 100)}
+        end
+
+        wanted = EtsBuffer.sums(tables.(0), ask.ranges, query, ask.max)
+        assert exact(sums(tables.(1), ask.ranges, query, ask.max)) == exact(wanted)
+      end
+
+      for {ets, native} <- buffers, do: {EtsBuffer.delete(ets), Buffer.delete(native)}
+    end
+  end
+
+  describe "sums" do
+    defp sum(rows, more \\ %{}, max \\ 1_000) do
+      buffer = insert!(Buffer.new(), rows, schemas(1))
+      query = %{id: 1, interval: nil, tags: [], fields: [0, 1], wanted: []}
+      query = Map.merge(Map.put(query, :stats, [:count, :sum, :min, :max]), more)
+      sums([{buffer.table, buffer.last_seq}], [{@first, @last}], query, max)
+    end
+
+    defp values(all), do: for({f, i} <- all, do: {1, 5, {"x"}, {f, i, nil, nil}})
+
+    test "of integers are exact, and of floats are infinite for ever" do
+      big = List.duplicate({1.7e308, @i64}, 5) ++ [{-1.7e308, 1}]
+      assert {:ok, %{{0, {}} => [f, i]}} = sum(values(big))
+      assert f == %{count: 6, sum: :infinity, min: -1.7e308, max: 1.7e308}
+      assert i == %{count: 6, sum: 5 * @i64 + 1, min: 1, max: @i64}
+      small = List.duplicate({-1.7e308, -@i64 - 1}, 3)
+      assert {:ok, %{{0, {}} => [%{sum: :infinity}, %{sum: sum}]}} = sum(values(small))
+      assert sum == 3 * (-@i64 - 1)
+    end
+
+    test "keep the first of equal values, and have nil without any" do
+      for zeros <- [[0.0, -0.0], [-0.0, 0.0]] do
+        assert {:ok, %{{0, {}} => [f, i]}} = sum(values(Enum.map(zeros, &{&1, nil})))
+        assert exact([f.min, f.max]) == exact([hd(zeros), hd(zeros)])
+        assert i == %{count: 0, sum: nil, min: nil, max: nil}
+      end
+
+      # A single one is not added to anything.
+      assert {:ok, %{{0, {}} => [f, _]}} = sum(values([{-0.0, 1}]))
+      assert exact(f.sum) == exact(-0.0)
+    end
+
+    # Tenths, whose sums show in what order they were added.
+    test "add floats in the same order as before" do
+      :rand.seed(:exsss, {4, 5, 6})
+
+      pairs =
+        for _ <- 1..2 do
+          rows =
+            for _ <- 1..2_000 do
+              time = :rand.uniform(180 * @minute) - 60 * @minute
+              {1, time, {"h#{:rand.uniform(2)}"}, {:rand.uniform(1_000) / 10, nil, nil, nil}}
+            end
+
+          both([{1, rows}])
+        end
+
+      tables = fn at -> for pair <- pairs, do: {elem(pair, at).table, 2_000} end
+      # Whole buckets, parts of some at the ends, and two ranges with the same windows.
+      ranges = [
+        [{@first, @last}],
+        [{-7 * @minute, 61 * @minute}],
+        [{0, 12 * @minute}, {12 * @minute, 100 * @minute}]
+      ]
+
+      query = %{id: 1, tags: [0], fields: [0], wanted: [], stats: [:count, :sum]}
+
+      results =
+        for ranges <- ranges,
+            interval <- [nil, 7_000_000, @minute, 5 * @minute, 7 * @minute, 60 * @minute] do
+          query = Map.put(query, :interval, interval)
+          wanted = EtsBuffer.sums(tables.(0), ranges, query, 100_000)
+
+          assert exact(sums(tables.(1), ranges, query, 100_000)) == exact(wanted),
+                 inspect({ranges, interval})
+
+          wanted
+        end
+
+      assert length(results) == 18
+    end
+
+    test "stop at the limit of groups" do
+      rows = for n <- 1..50, do: {1, n, {"h#{n}"}, {1.0, n, nil, nil}}
+      assert {:ok, parts} = sum(rows, %{tags: [0]}, 50)
+      assert map_size(parts) == 50
+      assert sum(rows, %{tags: [0]}, 49) == :too_many
+      assert sum(rows, %{interval: 1}, 49) == :too_many
+    end
+
+    test "of more rows than one hold of the lock takes" do
+      # Late points too, in one bucket.
+      times = for n <- 1..120_001, do: rem(n * 7_919, 120_001)
+      buffer = insert!(Buffer.new(), for(t <- times, do: {9, t, {}, {t}}), schemas(0))
+      query = %{id: 9, tags: [], fields: [0], wanted: [], stats: [:count, :sum]}
+
+      for interval <- [nil, 1_000, 5 * @minute], from <- [0, 11] do
+        query = Map.put(query, :interval, interval)
+        {:ok, parts} = sums([{buffer.table, 120_001}], [{from, @last}], query, 1_000)
+
+        assert parts |> Map.values() |> Enum.map(fn [part] -> part.count end) |> Enum.sum() ==
+                 120_001 - from
+
+        assert parts |> Map.values() |> Enum.map(fn [part] -> part.sum end) |> Enum.sum() ==
+                 Enum.sum(from..120_000)
+      end
+    end
+
+    test "of a buffer that was deleted raise" do
+      buffer = insert!(Buffer.new(), [{9, 1, {}, {1}}], schemas(0))
+      Buffer.delete(buffer)
+      query = %{id: 9, interval: nil, tags: [], fields: [0], wanted: [], stats: [:count]}
+      assert_raise ArgumentError, fn -> Buffer.sums([{buffer.table, 1}], [{0, 5}], query, 10) end
+    end
+  end
+
   test "a query goes on where it was, also when late points came meanwhile" do
     rows = fn times -> for t <- times, do: {9, t, {}, {t}} end
     buffer = insert!(Buffer.new(), rows.(1..500), schemas(0))
@@ -379,29 +566,6 @@ defmodule TempoDB.BufferTest do
     firsts = Buffer.fold(buffer.table, 1, 0, 5, 5, [], fn _, _, f, all -> [elem(f, 0) | all] end)
     assert firsts == [4.5, 3.5, 2.5, 1.5]
     assert Buffer.size(buffer.table) == 5
-  end
-
-  test "buckets have their highest sequence" do
-    # Late points, and more buckets than a short call looks at.
-    times = for n <- 1..3_000, do: (rem(n * 7, 1_500) - 700) * 5 * @minute + rem(n, 3)
-    buffer = insert!(Buffer.new(), for(t <- times, do: {9, t, {}, {1}}), schemas(0))
-
-    all =
-      times
-      |> Enum.with_index(1)
-      |> Enum.map(fn {t, n} -> {Integer.floor_div(t, 5 * @minute), n} end)
-
-    for {from, to} <- [{-900, 900}, {-3, 2}, {5, 5}, {7, 6}, {2_000, 3_000}] do
-      wanted = for {b, n} <- all, b >= from and b < to, into: %{}, do: {b, n}
-      found = Buffer.buckets(buffer.table, 9, from * 5 * @minute, to * 5 * @minute)
-      assert found == Enum.sort(wanted)
-    end
-
-    # A part of a bucket counts, and its end does not.
-    assert [{0, _}] = Buffer.buckets(buffer.table, 9, 5 * @minute - 1, 5 * @minute)
-    assert Buffer.buckets(buffer.table, 1, @first, @last) == []
-    Buffer.delete(buffer)
-    assert_raise ArgumentError, fn -> Buffer.buckets(buffer.table, 9, 0, 1) end
   end
 
   test "the memory estimate is not below what it takes" do

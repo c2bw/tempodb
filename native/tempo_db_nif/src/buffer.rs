@@ -5,6 +5,8 @@
 //! There are three locks. `writer` is held for a whole insert. The lock of the table is held to look something up, and
 //! never while its holder waits for a bucket. A reader may take it while it holds a bucket. So nobody waits in a circle.
 
+mod sums;
+
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound::Included;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,8 +24,6 @@ use crate::fit::{ABSENT, Type, kind_of};
 /// The length of a bucket in microseconds. Windows of 5 minutes, an hour or a day have whole buckets.
 const BUCKET: i64 = 300_000_000;
 const BUCKETS_OF_A_DAY: i64 = 86_400_000_000 / BUCKET;
-/// A call that must be short does not look at more buckets.
-const SHORT_BUCKETS: usize = 1_000;
 /// The number of a tag that is absent.
 const NONE: u32 = u32::MAX;
 
@@ -32,6 +32,8 @@ enum Fail {
     Busy,
     /// The buffer was deleted, or the call makes no sense.
     Refused,
+    /// There are more groups than allowed.
+    TooMany,
     /// A panic has left something half done.
     Broken,
     /// The payload is not one, with the reason of `TempoDB.Storage.Codec`.
@@ -44,6 +46,7 @@ fn answer<'a>(env: Env<'a>, result: Done<Term<'a>>) -> NifResult<Term<'a>> {
     match result {
         Ok(term) => Ok(term),
         Err(Fail::Busy) => Ok(atoms::busy().encode(env)),
+        Err(Fail::TooMany) => Ok(atoms::too_many().encode(env)),
         Err(Fail::Malformed(reason)) => Ok((atoms::error(), reason).encode(env)),
         // As a table of ETS that is gone.
         Err(Fail::Refused) => Err(Error::BadArg),
@@ -639,6 +642,17 @@ impl Buffer {
             .ok_or(Fail::Refused)
     }
 
+    /// The numbers of tag values, or none if one of them is in no row.
+    fn wanted(&self, wanted: &[(usize, Binary)], wait: bool) -> Done<Option<Vec<(usize, u32)>>> {
+        self.with_table(wait, |table| {
+            let numbers = &table.dictionary.numbers;
+            wanted
+                .iter()
+                .map(|(at, name)| numbers.get(name.as_slice()).map(|&number| (*at, number)))
+                .collect()
+        })
+    }
+
     /// The first bucket from one to another, or the last one if `last`.
     fn bucket(
         &self,
@@ -662,33 +676,6 @@ impl Buffer {
             };
             found.map(|(&(_, number), bucket)| (number, bucket.clone()))
         })
-    }
-
-    /// The numbers of the buckets from one to another that have rows, with the last sequence of each.
-    fn buckets(&self, id: u32, from: i64, to: i64, wait: bool) -> Done<Vec<(i64, i64)>> {
-        if from >= to {
-            return Ok(Vec::new());
-        }
-        let (low, high) = (from.div_euclid(BUCKET), (to - 1).div_euclid(BUCKET));
-        let most = if wait { usize::MAX } else { SHORT_BUCKETS };
-        let found: Vec<(i64, Shared)> = self.with_table(wait, |table| {
-            table
-                .buckets
-                .range((Included((id, low)), Included((id, high))))
-                .take(most)
-                .map(|(&(_, number), bucket)| (number, bucket.clone()))
-                .collect()
-        })?;
-        if found.len() == most {
-            return Err(Fail::Busy);
-        }
-        let mut numbers = Vec::with_capacity(found.len());
-        for (number, bucket) in found {
-            if let Some(&last) = read(&bucket, wait)?.seqs.last() {
-                numbers.push((number, last));
-            }
-        }
-        Ok(numbers)
     }
 
     fn span(&self, id: u32, from: i64, to: i64, wait: bool) -> Done<Option<(i64, i64)>> {
@@ -736,18 +723,7 @@ fn rows<'a>(
     let mut found: Vec<Term> = Vec::new();
     let end = |found: Vec<Term<'a>>| Ok((found, atoms::done()).encode(env));
 
-    // A value without a number is in no row.
-    let numbers = buffer.with_table(wait, |table| {
-        let number = |(at, name): &(usize, Binary)| {
-            table
-                .dictionary
-                .numbers
-                .get(name.as_slice())
-                .map(|&n| (*at, n))
-        };
-        wanted.iter().map(number).collect::<Option<Vec<_>>>()
-    })?;
-    let Some(wanted) = numbers else {
+    let Some(wanted) = buffer.wanted(&wanted, wait)? else {
         return end(found);
     };
     if from >= to {
@@ -960,38 +936,6 @@ fn buffer_span_short<'a>(
         buffer
             .span(id, from, to, false)
             .map(|span| span.encode(env)),
-    )
-}
-
-#[rustler::nif(schedule = "DirtyCpu")]
-fn buffer_buckets<'a>(
-    env: Env<'a>,
-    buffer: ResourceArc<Buffer>,
-    id: u32,
-    from: i64,
-    to: i64,
-) -> NifResult<Term<'a>> {
-    answer(
-        env,
-        buffer
-            .buckets(id, from, to, true)
-            .map(|all| all.encode(env)),
-    )
-}
-
-#[rustler::nif]
-fn buffer_buckets_short<'a>(
-    env: Env<'a>,
-    buffer: ResourceArc<Buffer>,
-    id: u32,
-    from: i64,
-    to: i64,
-) -> NifResult<Term<'a>> {
-    answer(
-        env,
-        buffer
-            .buckets(id, from, to, false)
-            .map(|all| all.encode(env)),
     )
 }
 

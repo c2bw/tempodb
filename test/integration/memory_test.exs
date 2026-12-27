@@ -54,6 +54,13 @@ defmodule TempoDB.MemoryTest do
     :ok = TempoDB.close(db)
   end
 
+  test "can have a window that is longer than all of time", %{tmp_dir: dir} do
+    db = filled(dir, for(n <- 1..5, do: {"m", n, %{}, %{v: n}}))
+    options = [aggregate: :sum, interval: {:days, 1_000_000_000}]
+    assert {:ok, [%{values: %{"v" => 15}}]} = TempoDB.query(db, "m", options)
+    :ok = TempoDB.close(db)
+  end
+
   test "have the same limits as those of files", %{tmp_dir: dir} do
     points =
       for n <- 0..99, do: {"m", n * @minute, %{host: "h#{rem(n, 2)}"}, %{v: 1.0e308, w: 1}}

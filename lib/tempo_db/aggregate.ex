@@ -17,7 +17,6 @@ defmodule TempoDB.Aggregate do
   @many_values 1_000
   # Without an interval, they are followed in windows of this length.
   @hour 3_600_000_000
-  @minute 60_000_000
 
   @doc "Returns `{:ok, rows}` with the public rows of a plan, or an error."
   def run(snapshot, plan, view) do
@@ -391,6 +390,13 @@ defmodule TempoDB.Aggregate do
   # Most windows of a long chart are in one file only. Their rows need no map: they are collected in
   # `alone`, and only `parts` can get more from another file. `shared` has the ranges of windows that two
   # of the files and the memory may have, by the times that are known of them.
+  # Those of the memory, as a list. Without any files they are all.
+  defp start(pairs, [], _, _) when is_list(pairs),
+    do: %{parts: %{}, alone: [pairs], count: 0, shared: [], interval: nil, direct: nil}
+
+  defp start(pairs, files, interval, direct_ok?) when is_list(pairs),
+    do: start(Map.new(pairs), files, interval, direct_ok?)
+
   defp start(parts, _, nil, _),
     do: %{parts: parts, alone: [], count: 0, shared: :all, interval: nil, direct: nil}
 
@@ -625,8 +631,8 @@ defmodule TempoDB.Aggregate do
   defp insert(parts, _, _, max) when map_size(parts) >= max, do: too_many(max)
   defp insert(parts, key, values, _), do: Map.put(parts, key, values)
 
-  defp too_many(max),
-    do: throw({:aggregate, {:result_too_large, %{option: :max_result_points, limit: max}}})
+  defp too_many(max), do: throw({:aggregate, too_large(max)})
+  defp too_large(max), do: {:result_too_large, %{option: :max_result_points, limit: max}}
 
   @doc false
   # Adds up two parts of one field.
@@ -652,202 +658,30 @@ defmodule TempoDB.Aggregate do
 
   ## Memory
 
-  defp add_memory(snapshot, filters, plan, view, stats, max) do
-    parts =
-      Enum.reduce(filters, %{}, &add_memory(snapshot, &1, plan, view, stats, max, &2))
+  # All filters want the same tags.
+  defp add_memory(snapshot, [%{tags: tags} | _] = filters, plan, view, stats, max) do
+    query = %{
+      id: snapshot.schema.id,
+      interval: plan.interval,
+      tags: Enum.map(view.tags, &elem(&1, 1)),
+      fields: Enum.map(view.fields, &elem(&1, 1)),
+      wanted: Enum.map(tags, fn {name, value} -> {view.tag_at[name], value} end),
+      stats: stats
+    }
 
-    {:ok, parts}
+    ranges = Enum.map(filters, &{&1.from, &1.to})
+
+    case Buffer.sums(snapshot.tables, ranges, query, max) do
+      {:ok, windows, groups, fields} ->
+        {:ok, pairs(windows, groups, parts_of(fields, length(windows)))}
+
+      :too_many ->
+        {:error, too_large(max)}
+    end
   rescue
     # The table goes when the instance stops.
     ArgumentError -> {:error, :closed}
-  catch
-    # This may be a process of its own.
-    {:aggregate, error} -> {:error, error}
   end
-
-  # Adds the points in memory to parts. If each window has whole buckets of 5 minutes, or each bucket whole windows
-  # of a minute or more, the sums of a whole bucket are kept in the cache of its buffer, for charts that ask again.
-  defp add_memory(snapshot, filter, plan, view, stats, max, parts) do
-    interval = plan.interval
-    columns = Enum.map(view.fields, &elem(&1, 1))
-    wanted = Enum.map(filter.tags, fn {name, value} -> {view.tag_at[name], value} end)
-    caches = Map.get(snapshot, :caches, %{})
-    bucket_us = Buffer.bucket_us()
-    wide? = interval != nil and rem(interval, bucket_us) == 0
-
-    # What is kept for a bucket is small only if it has few windows.
-    memoize? =
-      wide? or (interval != nil and interval >= @minute and rem(bucket_us, interval) == 0)
-
-    if memoize? do
-      id = snapshot.schema.id
-      cache_key = {interval, filter.tags, view.tags, columns, stats}
-
-      Enum.reduce(snapshot.tables, parts, fn {table, last_seq}, parts ->
-        cache = Map.get(caches, table)
-
-        table
-        |> Buffer.buckets(id, filter.from, filter.to)
-        |> Enum.reduce(parts, fn {b, bucket_seq}, parts ->
-          {from, to} = {b * bucket_us, (b + 1) * bucket_us}
-
-          sum = fn from, to, parts ->
-            fold_window(
-              table,
-              id,
-              from,
-              to,
-              last_seq,
-              plan,
-              view,
-              columns,
-              wanted,
-              stats,
-              max,
-              parts
-            )
-          end
-
-          # Later points of the bucket must not be in it, nor in what others find there.
-          if cache != nil and bucket_seq <= last_seq and filter.from <= from and filter.to >= to do
-            cache
-            |> kept({id, b, cache_key}, bucket_seq, fn -> sum.(from, to, %{}) end)
-            |> merge_bucket_parts(parts, max)
-          else
-            sum.(max(filter.from, from), min(filter.to, to), parts)
-          end
-        end)
-      end)
-    else
-      add_memory_general(snapshot, filter, plan, view, stats, max, parts)
-    end
-  end
-
-  @max_bucket_cache 4_096
-
-  # The sums of a bucket as of its highest sequence. Those of an older one are replaced.
-  defp kept(cache, key, seq, fun) do
-    case :ets.lookup(cache, key) do
-      [{_, ^seq, parts}] ->
-        parts
-
-      found ->
-        parts = fun.()
-
-        if found != [] or :ets.info(cache, :size) < @max_bucket_cache,
-          do: :ets.insert(cache, {key, seq, parts})
-
-        parts
-    end
-  end
-
-  defp merge_bucket_parts(bucket_parts, parts, _max) when map_size(bucket_parts) == 0, do: parts
-
-  defp merge_bucket_parts(bucket_parts, parts, max) when map_size(parts) == 0 do
-    if map_size(bucket_parts) > max, do: too_many(max)
-    bucket_parts
-  end
-
-  defp merge_bucket_parts(bucket_parts, parts, max) do
-    Enum.reduce(bucket_parts, parts, fn entry, acc -> add_group(entry, acc, max) end)
-  end
-
-  defp add_memory_general(snapshot, filter, plan, view, stats, max, parts) do
-    columns = Enum.map(view.fields, &elem(&1, 1))
-    wanted = Enum.map(filter.tags, fn {name, value} -> {view.tag_at[name], value} end)
-    %{from: from, to: to} = filter
-
-    Enum.reduce(snapshot.tables, parts, fn {table, last_seq}, parts ->
-      id = snapshot.schema.id
-      fold_window(table, id, from, to, last_seq, plan, view, columns, wanted, stats, max, parts)
-    end)
-  end
-
-  defp fold_window(table, id, from, to, last_seq, plan, view, columns, wanted, stats, max, parts) do
-    zero = Enum.map(stats, &if(&1 == :count, do: 0))
-    none = Enum.map(columns, fn _ -> zero end)
-    step = make_step(plan.interval, picker(view.tags), columns, none, stats, max)
-
-    # Without windows there is one, which has everything.
-    till = if plan.interval, do: from, else: to
-    state = {0, till, %{}, parts}
-    state = Buffer.fold(table, id, from, to, last_seq, state, step, wanted)
-    close(state, elem(state, 2), elem(state, 3), stats)
-  end
-
-  defp make_step(interval, group, columns, none, stats, max) do
-    add = fn tags, fields, {window, till, open, parts} ->
-      key = group.(tags)
-
-      case open do
-        %{^key => totals} ->
-          {window, till, %{open | key => add_fields(columns, totals, fields, stats)}, parts}
-
-        _ ->
-          {old, parts} = Map.pop(parts, {window, key})
-          if old == nil and map_size(parts) + map_size(open) >= max, do: too_many(max)
-          totals = if old, do: Enum.map(old, &to_totals(&1, stats)), else: none
-          open = Map.put(open, key, add_fields(columns, totals, fields, stats))
-          {window, till, open, parts}
-      end
-    end
-
-    fn time, tags, fields, {_, till, open, parts} = state ->
-      if time < till do
-        add.(tags, fields, state)
-      else
-        window = Integer.floor_div(time, interval) * interval
-        add.(tags, fields, {window, window + interval, %{}, close(state, open, parts, stats)})
-      end
-    end
-  end
-
-  defp close({window, _, _, _}, open, parts, stats) do
-    Enum.reduce(open, parts, fn {key, totals}, parts ->
-      part = Enum.map(totals, &(stats |> Enum.zip(&1) |> Map.new()))
-      Map.put(parts, {window, key}, part)
-    end)
-  end
-
-  defp to_totals(part, stats), do: Enum.map(stats, &Map.fetch!(part, &1))
-
-  defp picker([]), do: fn _ -> {} end
-  defp picker([{_, at}]), do: fn tags -> {column(tags, at)} end
-
-  defp picker(columns),
-    do: fn tags -> columns |> Enum.map(fn {_, at} -> column(tags, at) end) |> List.to_tuple() end
-
-  # Rows in memory may be shorter than the newest schema, which only ever gets longer.
-  defp column(row, at) when at < tuple_size(row), do: elem(row, at)
-  defp column(_, _), do: nil
-
-  defp add_fields([at | columns], [totals | rest], fields, stats) do
-    totals =
-      case column(fields, at) do
-        nil -> totals
-        value -> add_value(stats, totals, value)
-      end
-
-    [totals | add_fields(columns, rest, fields, stats)]
-  end
-
-  defp add_fields([], [], _, _), do: []
-
-  defp add_value([:count | stats], [n | rest], value),
-    do: [n + 1 | add_value(stats, rest, value)]
-
-  defp add_value([_ | stats], [nil | rest], value), do: [value | add_value(stats, rest, value)]
-
-  defp add_value([:sum | stats], [sum | rest], value),
-    do: [plus(sum, value) | add_value(stats, rest, value)]
-
-  defp add_value([:min | stats], [low | rest], value),
-    do: [min(low, value) | add_value(stats, rest, value)]
-
-  defp add_value([:max | stats], [high | rest], value),
-    do: [max(high, value) | add_value(stats, rest, value)]
-
-  defp add_value([], [], _), do: []
 
   ## Rows
 

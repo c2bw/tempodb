@@ -98,8 +98,13 @@ that changed on the way.
 - Of equal values min and max keep the first, so that `0.0` and `-0.0` stay as they are.
 - More groups than allowed stop it with the error of today, before all of them are made.
 
-Sums that are kept for each bucket exist because ETS was slow. They go away if a live chart is as fast without them,
-which is measured before they are removed.
+Sums that were kept for each bucket existed because ETS was slow. Step 3 measured live charts without them and removed
+them. With 20,000 points in memory a chart that asks again took 0.5 to 1.2 times as long as before, and one after new
+points 0.8 times. With 120,000 points, windows of 5 minutes took 0.75 times as long, of one minute half, and of one hour
+up to 1.2 times, and of one host up to 1.3 times, which are at most 0.4 ms. Sums that had not been kept are 25 to 70 times as fast.
+
+A sum of a whole bucket is still made on its own before it is added to the others, where windows and buckets fit into each
+other. The last digits of a sum of floats depend on that, so it stays as it was.
 
 ### Locks and schedulers
 

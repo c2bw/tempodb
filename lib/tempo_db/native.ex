@@ -55,8 +55,10 @@ defmodule TempoDB.Native do
   def buffer_read_short(_buffer, _query, _wanted, _place), do: :persistent_term.get(__MODULE__)
   def buffer_span(_buffer, _id, _from, _to), do: :persistent_term.get(__MODULE__)
   def buffer_span_short(_buffer, _id, _from, _to), do: :persistent_term.get(__MODULE__)
-  def buffer_buckets(_buffer, _id, _from, _to), do: :persistent_term.get(__MODULE__)
-  def buffer_buckets_short(_buffer, _id, _from, _to), do: :persistent_term.get(__MODULE__)
+
+  def buffer_sums(_buffers, _ranges, _question, _tags, _fields, _wanted, _stats),
+    do: :persistent_term.get(__MODULE__)
+
   def buffer_size(_buffer), do: :persistent_term.get(__MODULE__)
   def buffer_memory(_buffer), do: :persistent_term.get(__MODULE__)
 end

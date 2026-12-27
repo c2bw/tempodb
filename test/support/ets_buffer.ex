@@ -340,4 +340,59 @@ defmodule TempoDB.EtsBuffer do
       end
     )
   end
+
+  @doc "What `TempoDB.Buffer.sums/4` returns, row by row."
+  def sums(tables, ranges, query, max) do
+    interval = query.interval
+
+    apart? =
+      interval != nil and interval >= 60_000_000 and
+        (rem(interval, @bucket_us) == 0 or rem(@bucket_us, interval) == 0)
+
+    parts =
+      for {from, to} <- ranges, {table, last_seq} <- tables, reduce: %{} do
+        parts ->
+          rows =
+            fold(table, query.id, from, to, last_seq, [], &[{&1, &2, &3} | &4], query.wanted)
+
+          rows
+          |> Enum.reverse()
+          |> Enum.chunk_by(fn {time, _, _} ->
+            if apart?, do: Integer.floor_div(time, @bucket_us)
+          end)
+          |> Enum.reduce(parts, fn [{time, _, _} | _] = rows, parts ->
+            start = Integer.floor_div(time, @bucket_us) * @bucket_us
+
+            if apart? and from <= start and to >= start + @bucket_us,
+              do: Map.merge(parts, add(rows, query, %{}), fn _, a, b -> merge(a, b) end),
+              else: add(rows, query, parts)
+          end)
+      end
+
+    if map_size(parts) > max, do: :too_many, else: {:ok, parts}
+  end
+
+  defp add(rows, query, parts) do
+    Enum.reduce(rows, parts, fn {time, tags, fields}, parts ->
+      window =
+        if query.interval, do: Integer.floor_div(time, query.interval) * query.interval, else: 0
+
+      at = &if(&2 < tuple_size(&1), do: elem(&1, &2))
+      group = query.tags |> Enum.map(&at.(tags, &1)) |> List.to_tuple()
+
+      row =
+        for place <- query.fields do
+          value = at.(fields, place)
+
+          Map.new(
+            query.stats,
+            &{&1, if(&1 == :count, do: if(value == nil, do: 0, else: 1), else: value)}
+          )
+        end
+
+      Map.update(parts, {window, group}, row, &merge(&1, row))
+    end)
+  end
+
+  defp merge(old, new), do: Enum.zip_with(old, new, &TempoDB.Aggregate.merge/2)
 end

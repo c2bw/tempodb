@@ -10,8 +10,8 @@
   earlier than before.
 - **`:increase` without a rollup is three to five times as fast** for 10,000 points or more in files, alone or with
   `:count`. With few points for each window of a series, or with other aggregates beside it, it takes as long as before.
-- Aggregates with windows of one minute, or of others that divide five minutes, keep what they summed up of points in
-  memory, as those of five minutes and more did. A live chart that asks again sums up only what changed.
+- **Aggregates of points in memory are much faster**, except `:increase`: over 20 times where nothing was kept from an
+  earlier query, and about twice for live charts with windows of one minute.
 - `import/4` takes about two thirds of the time. The processes that read the file also prepare its points for the log,
   so other writes wait less for an import.
 

@@ -3,7 +3,7 @@ defmodule TempoDB.AggregateTest do
   # Not async: it traces calls.
   use ExUnit.Case, async: false
 
-  alias TempoDB.{Buffer, Reference}
+  alias TempoDB.Reference
   alias TempoDB.Storage.Vortex, as: Adapter
 
   @moduletag :tmp_dir
@@ -48,7 +48,7 @@ defmodule TempoDB.AggregateTest do
       end
     end
 
-    test "are right the first time, from the cache, and after more points", %{tmp_dir: dir} do
+    test "are right, also after late points", %{tmp_dir: dir} do
       {:ok, db} = TempoDB.open(dir, flush_interval: :infinity)
       points = gauge(-100, 300)
       write(db, points)
@@ -65,21 +65,10 @@ defmodule TempoDB.AggregateTest do
             range <- [[], [range: {-93 * @second, 1_234 * @second}]] do
           options = [aggregate: aggregate, interval: interval, select: select] ++ group ++ range
           wanted = Reference.query(points, "m", options)
-          for _ <- 1..2, do: assert({:ok, wanted} == TempoDB.query(db, "m", options))
+          assert {:ok, wanted} == TempoDB.query(db, "m", options)
         end
       end
 
-      :ok = TempoDB.close(db)
-    end
-
-    test "are not summed up again when nothing changed", %{tmp_dir: dir} do
-      {:ok, db} = TempoDB.open(dir, flush_interval: :infinity)
-      write(db, gauge(0, 700))
-      options = [aggregate: [:mean, :max], interval: {:minutes, 1}, group_by: [:host]]
-      query = fn -> TempoDB.query(db, "m", options) end
-      {first, count} = calls({Buffer, :fold, 8}, query)
-      assert count > 0
-      assert {^first, 0} = calls({Buffer, :fold, 8}, query)
       :ok = TempoDB.close(db)
     end
   end

@@ -236,8 +236,21 @@ defmodule TempoDB.LifecycleTest do
   test "requests beyond the limit are refused at once", %{tmp_dir: dir} do
     {:ok, db} = TempoDB.open(dir, max_pending_requests: 4)
     :ok = :sys.suspend(db)
-    tasks = for value <- 1..12, do: Task.async(fn -> put(db, value) end)
-    assert TestVM.eventually(fn -> Enum.count(tasks, &(not Process.alive?(&1.pid))) == 8 end)
+    {:ok, %{slots: slots}} = TempoDB.Client.context(db)
+
+    # One after the other: of several at the same moment, each may count the others and be refused.
+    tasks =
+      for value <- 1..12 do
+        task = Task.async(fn -> put(db, value) end)
+
+        assert TestVM.eventually(fn ->
+                 not Process.alive?(task.pid) or :ets.info(slots, :size) == value
+               end)
+
+        task
+      end
+
+    assert Enum.count(tasks, &(not Process.alive?(&1.pid))) == 8
     # A caller that dies gives its slot back in the end, and its write may still happen.
     assert {:error, {:unknown_outcome, %{reason: :timeout}}} ==
              Task.await(

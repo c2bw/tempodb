@@ -10,6 +10,7 @@ mod atoms {
         fitted, fallback, clock,
         busy, done, asc, desc, ok, error,
         measurement, row, value, trailing_bytes,
+        count, sum, min, max, infinity, too_many,
     }
 }
 

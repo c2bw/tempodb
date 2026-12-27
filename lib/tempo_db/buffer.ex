@@ -15,10 +15,7 @@ defmodule TempoDB.Buffer do
   # `bytes` is the estimate that options and telemetry use. It is far above what rows take here, but not if only a few
   # of them are in each bucket. So `overhead` has what buckets, their columns and different tag values take
   # besides, and a limit on memory needs both.
-  defstruct [:table, :cache, rows: 0, bytes: 0, overhead: 0, last_seq: 0, partitions: %{}]
-
-  # Sums of buckets that readers keep, see `TempoDB.Aggregate`.
-  @cache [:set, :public, read_concurrency: true, write_concurrency: true]
+  defstruct [:table, rows: 0, bytes: 0, overhead: 0, last_seq: 0, partitions: %{}]
 
   # Rows that a fold reads at once.
   @chunk 1_000
@@ -35,17 +32,12 @@ defmodule TempoDB.Buffer do
 
   # The length of the buckets in the library, in microseconds.
   @bucket_us 300_000_000
-  def bucket_us, do: @bucket_us
 
   @doc "A buffer that lasts until `delete/1`, or until the end of the process that calls this."
-  def new, do: %__MODULE__{table: Native.buffer_new(), cache: :ets.new(__MODULE__, @cache)}
+  def new, do: %__MODULE__{table: Native.buffer_new()}
 
   @doc "Frees the memory at once. Whoever still reads gets an `ArgumentError`. Does nothing the second time."
-  def delete(%__MODULE__{table: table, cache: cache}) do
-    :ok = Native.buffer_delete(table)
-    if :ets.info(cache) != :undefined, do: :ets.delete(cache)
-    :ok
-  end
+  def delete(%__MODULE__{table: table}), do: Native.buffer_delete(table)
 
   @doc "What counts for a limit on memory."
   def memory(%__MODULE__{bytes: bytes, overhead: overhead}), do: bytes + overhead
@@ -143,17 +135,42 @@ defmodule TempoDB.Buffer do
     fold_from(table, query, next, acc, fun)
   end
 
+  # Shorter windows than this never had whole buckets of their own.
+  @minute 60_000_000
+  @longest 0x7FFFFFFFFFFFFFFF
+
+  @doc """
+  Adds up the rows of some ranges of time, `{from, to}`, in some buffers, given as `{table, last_seq}`.
+
+  A query is `%{id, interval, tags, fields, wanted, stats}`. `tags` and `fields` have the places of columns, and `stats`
+  some of `:count`, `:sum`, `:min` and `:max`. Without an interval there is one window, 0.
+
+  Returns `{:ok, windows, groups, fields}`, or `:too_many` if that were more than `max`. The first two are lists, and
+  each field is a keyword list with the values of each stat. No two have the same window and group. A sum of floats
+  beyond the largest one is `:infinity`.
+
+  Floats are added range by range, in each buffer by buffer, and there in the order of the rows. But where windows and
+  buckets fit into each other, whole buckets are added up on their own first. The last digits of a sum depend on that,
+  and should not change from one version to the next.
+  """
+  def sums(tables, ranges, query, max) do
+    %{interval: interval, id: id} = query
+
+    apart? =
+      interval != nil and interval >= @minute and
+        (rem(interval, @bucket_us) == 0 or rem(@bucket_us, interval) == 0)
+
+    # Longer ones than all of time make the same windows, and the library has 64 bits.
+    question = {id, interval && min(interval, @longest), apart?, max}
+    %{tags: tags, fields: fields, wanted: wanted, stats: stats} = query
+    Native.buffer_sums(tables, ranges, question, tags, fields, wanted, stats)
+  end
+
   @doc """
   The first and last time that a query could return, or `nil`. Later writes can make it larger, never smaller.
   """
   def span(table, id, from, to),
     do: call(true, :buffer_span_short, :buffer_span, [table, id, from, to])
-
-  @doc """
-  Lists the buckets with rows between two times, as `{number, last_seq}` with the highest sequence of the bucket.
-  """
-  def buckets(table, id, from, to),
-    do: call(true, :buffer_buckets_short, :buffer_buckets, [table, id, from, to])
 
   @doc "The number of rows, also after `delete/1`."
   def size(table), do: Native.buffer_size(table)

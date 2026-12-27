@@ -118,10 +118,8 @@ and never more than `:max_open_segments`. We first split every query fully. With
 up to 21% slower than no splitting at all, because all threads were busy anyway.
 
 Points in memory are added up in one pass, in order of time, while the files are read. Their sums
-still come first when the results are added. A pass takes 1,000 rows at a time.
-
-Sums of points in memory are kept for each bucket of five minutes, until a point comes to it. That is for windows of
-whole buckets, and for those of a minute or more that divide a bucket.
+still come first when the results are added. The native library does that, for up to 50,000 rows of a
+bucket at a time. It is fast enough that nothing is kept for the next query.
 
 **Increases** depend on the order of the points, so files and memory that share no times are added up one after the
 other, with the last values of each series in between. For 10,000 points or more in files, Vortex sorts them by series
