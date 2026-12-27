@@ -3,7 +3,7 @@ defmodule TempoDB.FitTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias TempoDB.{Fit, Native, Options, Schema}
+  alias TempoDB.{Fit, Native, Options, Point, Schema}
   alias TempoDB.Storage.Codec
 
   @i64 0x7FFFFFFFFFFFFFFF
@@ -68,6 +68,9 @@ defmodule TempoDB.FitTest do
     found
   end
 
+  defp module(:native), do: &Fit.native/4
+  defp module(:elixir), do: &Fit.elixir/4
+
   # `==` would take 1 for 1.0, and 0.0 for -0.0.
   defp bytes(term), do: :erlang.term_to_binary(term, [:deterministic])
 
@@ -119,6 +122,51 @@ defmodule TempoDB.FitTest do
       assert {:fitted, 5, _, _, _, %{0xFFFFFFFF => 3, 1 => 1_000}} = fit(entries)
     end
 
+    test "with atoms as names, also mixed with strings" do
+      entries = [
+        {:cpu, %{v: 1.5}, [tags: %{host: "a"}, timestamp: 1]},
+        {"cpu", %{"v" => 1.5}, [tags: %{host: "a"}, timestamp: 1]},
+        {:cpu, %{v: 1.5}, [tags: %{"host" => "a"}, timestamp: 1]},
+        {:"wide é", %{:s => "x", "i" => 1, :b => nil, "f" => 2.0},
+         [tags: %{:z => "1", "a" => "2"}, timestamp: 1]},
+        {:bare, %{i: 7}, [timestamp: 1]},
+        {"cpu", %{"v" => 1.5}, [tags: %{"host" => "a"}, timestamp: 1]}
+      ]
+
+      assert {:fitted, 6, _, _, payload, _} = fit(entries)
+      point = {1, 1, {"a"}, {1.5}}
+      wide = {7, 1, {"1", "2"}, {"x", 1, nil, 2.0}}
+      assert rows(payload, 6) == [point, point, point, wide, {0xFFFFFFFF, 1, {}, {7}}, point]
+    end
+
+    test "columns whose names are those of values need strings" do
+      schema = %Schema{id: 3, measurement: "odd", version: 1, tags: [], fields: [{"nil", :int64}]}
+      fit = &module(&1).(&2, %{"odd" => 3}, %{3 => schema}, options())
+
+      for way <- [:native, :elixir] do
+        assert {:fitted, 1, _, _, _, _} = fit.(way, [{"odd", %{"nil" => 1}, [timestamp: 1]}])
+        assert {:fallback, _} = fit.(way, [{"odd", %{nil => 1}, [timestamp: 1]}])
+      end
+    end
+
+    test "with a DateTime of any day" do
+      # The first and last of each month around leap years, and the ends of the calendar.
+      years = [-9999, -401, -400, -100, -4, -1, 0, 1, 4, 1600, 1900, 1969, 1970, 2000, 2024, 9999]
+
+      times =
+        for year <- years, month <- 1..12, last? <- [false, true] do
+          first = Date.new!(year, month, 1)
+          date = if last?, do: Date.end_of_month(first), else: first
+          DateTime.new!(date, if(last?, do: ~T[23:59:59.999999], else: ~T[00:00:00]))
+        end
+
+      entries = for time <- times, do: {"bare", %{"i" => 1}, [timestamp: time]}
+      count = length(times)
+      assert {:fitted, ^count, _, _, payload, _} = fit(entries)
+      wanted = Enum.map(times, &DateTime.to_unix(&1, :microsecond))
+      assert Enum.map(rows(payload, count), &elem(&1, 1)) == wanted
+    end
+
     test "with strings that are parts of others" do
       <<_::binary-3, part::binary-5, _::binary>> = String.duplicate("abcdefgh", 100)
 
@@ -142,7 +190,12 @@ defmodule TempoDB.FitTest do
         {"bare", %{"i" => true}, [timestamp: 1]},
         cpu(tags, %{"v" => "1.0"}),
         cpu(tags, %{"v" => :nope}),
-        cpu(tags, %{v: 1.0}),
+        # A name twice, or one that is a value.
+        cpu(tags, %{:v => 1.0, "v" => 1.0}),
+        cpu(%{:host => "a", "host" => "a"}, v),
+        cpu(tags, %{w: 1.0}),
+        cpu(tags, %{nil: 1.0}),
+        cpu(tags, %{1 => 1.0}),
         cpu(tags, %{"v" => 1.0, "w" => 1.0}),
         cpu(tags, %{"w" => 1.0}),
         cpu(tags, %{}),
@@ -154,7 +207,6 @@ defmodule TempoDB.FitTest do
         cpu(%{"host" => <<1::7>>}, v),
         cpu(%{"host" => :a}, v),
         cpu(%{"host" => nil}, v),
-        cpu(%{host: "a"}, v),
         cpu(%{}, v),
         cpu(%{"host" => "a", "x" => "b"}, v),
         cpu([{"host", "a"}], v),
@@ -164,8 +216,16 @@ defmodule TempoDB.FitTest do
         cpu(tags, v, @last + 1),
         cpu(tags, v, @first - 1),
         cpu(tags, v, 2 ** 80),
-        cpu(tags, v, ~U[2024-01-01 00:00:00Z]),
-        {:cpu, v, [tags: tags, timestamp: 1]},
+        cpu(tags, v, ~N[2024-01-01 00:00:00]),
+        cpu(tags, v, ~D[2024-01-01]),
+        cpu(tags, v, %{~U[2024-01-01 00:00:00Z] | utc_offset: 3600}),
+        cpu(tags, v, %{~U[2024-01-01 00:00:00Z] | std_offset: 3600}),
+        cpu(tags, v, %{~U[2024-01-01 00:00:00Z] | time_zone: "Europe/Vienna"}),
+        cpu(tags, v, %{~U[2024-01-01 00:00:00Z] | calendar: Other}),
+        cpu(tags, v, %{~U[2024-01-01 00:00:00Z] | year: 10_000}),
+        cpu(tags, v, Map.from_struct(~U[2024-01-01 00:00:00Z])),
+        {:none, v, [tags: tags, timestamp: 1]},
+        {nil, v, [tags: tags, timestamp: 1]},
         {"none", v, [tags: tags, timestamp: 1]},
         {<<1::3>>, v, [timestamp: 1]},
         {"cpu", v, [tags: tags, tags: tags, timestamp: 1]},
@@ -224,7 +284,8 @@ defmodule TempoDB.FitTest do
                 {name, mostly(or_nil(value(type)), resize(term(), 10))}
               end)
             ),
-          time <- mostly(integer(@first..@last), one_of([float(), constant(@last + 1)])),
+          time <- mostly(time(), one_of([float(), constant(@last + 1)])),
+          atoms <- fixed_list(for _ <- 1..3, do: frequency([{2, constant(true)}, {1, boolean()}])),
           opts <-
             frequency([
               {8, constant(tags: tags, timestamp: time)},
@@ -232,7 +293,33 @@ defmodule TempoDB.FitTest do
               {1, constant(tags: tags)}
             ])
         ) do
-      {measurement, fields, opts}
+      [name?, tags?, fields?] = atoms
+      opts = Keyword.replace(opts, :tags, atoms(tags, tags?))
+
+      {if(name?, do: String.to_atom(measurement), else: measurement), atoms(fields, fields?),
+       opts}
+    end
+  end
+
+  defp time do
+    one_of([
+      integer(@first..@last),
+      map(integer(@first..@last), &DateTime.from_unix!(&1, :microsecond)),
+      map(integer(-100_000..100_000), &DateTime.from_unix!(&1, :second))
+    ])
+  end
+
+  defp atoms(map, false), do: map
+  defp atoms(map, true), do: Map.new(map, fn {name, value} -> {String.to_atom(name), value} end)
+
+  # What the slower way stores, which must be the same.
+  defp slowly(entries, options) do
+    for {entry, seq} <- Enum.with_index(entries, 1), reduce: <<0::16>> do
+      payload ->
+        {measurement, fields, opts} = entry
+        {:ok, point, _} = Point.normalize(measurement, fields, opts, 1_000, options)
+        {:ok, schema, tags, fields} = Schema.fit(@schemas[@ids[elem(point, 0)]], point, options)
+        Codec.row(payload, schema.id, {{elem(point, 1), seq}, tags, fields})
     end
   end
 
@@ -243,7 +330,8 @@ defmodule TempoDB.FitTest do
 
   property "random batches give the same in both ways" do
     check all(entries <- list_of(entry(), max_length: 60), max_runs: 150) do
-      fit(entries)
+      with {:fitted, _, _, _, payload, _} <- fit(entries),
+           do: assert(payload == slowly(entries, options()))
     end
   end
 end

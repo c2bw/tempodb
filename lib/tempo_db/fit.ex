@@ -155,7 +155,30 @@ defmodule TempoDB.Fit do
     end
   end
 
+  defp resolve_schema(entry, last, ids, schemas)
+       when is_tuple(entry) and tuple_size(entry) in 2..3 do
+    case elem(entry, 0) do
+      name when is_atom(name) and name not in [nil, true, false] ->
+        entry |> put_elem(0, Atom.to_string(name)) |> resolve_schema(last, ids, schemas)
+
+      _ ->
+        :fallback
+    end
+  end
+
   defp resolve_schema(_, _, _, _), do: :fallback
+
+  # The value of a column in a map. Its name can also be an atom there. If the map has as many names as the schema and all
+  # of those are found, then it has no other, and none twice.
+  defp value(map, name) do
+    case map do
+      %{^name => value} -> {:ok, value}
+      _ when name in ["nil", "true", "false"] -> :error
+      _ -> Map.fetch(map, String.to_existing_atom(name))
+    end
+  rescue
+    ArgumentError -> :error
+  end
 
   # Fast specialized path: 1 string tag + 1 float64 field (the dominant time-series shape).
   defp fit_entry(
@@ -168,11 +191,11 @@ defmodule TempoDB.Fit do
        when is_map(fields_map) and not is_struct(fields_map) and map_size(fields_map) == 1 do
     with {:ok, tags_map, time, now} <- fast_opts(opts, now, limits),
          true <- is_map(tags_map) and not is_struct(tags_map) and map_size(tags_map) == 1,
-         %{^tk => tv} <- tags_map,
+         {:ok, tv} <- value(tags_map, tk),
          true <-
            is_binary(tv) and byte_size(tv) <= limits.max_string_bytes and
              String.valid?(tv, :fast_ascii),
-         %{^fk => fv} <- fields_map do
+         {:ok, fv} <- value(fields_map, fk) do
       cond do
         is_float(fv) ->
           t_len = byte_size(tv)
@@ -236,19 +259,19 @@ defmodule TempoDB.Fit do
     if valid_time?(now), do: {:ok, tags, now, now}, else: :fallback
   end
 
-  defp fast_opts([timestamp: t], now, _limits) when is_integer(t) do
-    if valid_time?(t), do: {:ok, %{}, t, now}, else: :fallback
-  end
-
-  defp fast_opts([tags: tags, timestamp: t], now, _limits) when is_integer(t) do
-    if valid_time?(t), do: {:ok, tags, t, now}, else: :fallback
-  end
-
-  defp fast_opts([timestamp: t, tags: tags], now, _limits) when is_integer(t) do
-    if valid_time?(t), do: {:ok, tags, t, now}, else: :fallback
-  end
-
+  defp fast_opts([timestamp: t], now, _), do: at(%{}, t, now)
+  defp fast_opts([tags: tags, timestamp: t], now, _), do: at(tags, t, now)
+  defp fast_opts([timestamp: t, tags: tags], now, _), do: at(tags, t, now)
   defp fast_opts(_, _, _), do: :fallback
+
+  defp at(tags, %DateTime{} = time, now) do
+    with {:ok, time} <- Point.time(time), do: at(tags, time, now), else: (_ -> :fallback)
+  end
+
+  defp at(tags, time, now) when is_integer(time),
+    do: if(valid_time?(time), do: {:ok, tags, time, now}, else: :fallback)
+
+  defp at(_, _, _), do: :fallback
 
   defp valid_time?(t), do: t >= @first_time and t <= @last_time
 
@@ -256,8 +279,8 @@ defmodule TempoDB.Fit do
     do: {:ok, payload, bytes}
 
   defp fit_known_tags([k | ks], map, limits, payload, bytes) do
-    case map do
-      %{^k => v} when is_binary(v) ->
+    case value(map, k) do
+      {:ok, v} when is_binary(v) ->
         len = byte_size(v)
 
         if len <= limits.max_string_bytes and String.valid?(v, :fast_ascii) do
@@ -281,23 +304,23 @@ defmodule TempoDB.Fit do
     do: {:ok, payload, bytes}
 
   defp fit_known_fields([{k, type} | fs], map, limits, payload, bytes) do
-    case map do
-      %{^k => nil} ->
+    case value(map, k) do
+      {:ok, nil} ->
         fit_known_fields(fs, map, limits, <<payload::binary, 0>>, bytes)
 
-      %{^k => v} when type == :float64 and is_float(v) ->
+      {:ok, v} when type == :float64 and is_float(v) ->
         fit_known_fields(fs, map, limits, <<payload::binary, 1, v::float-64>>, bytes)
 
-      %{^k => v} when type == :int64 and is_integer(v) and v >= @min_i64 and v <= @max_i64 ->
+      {:ok, v} when type == :int64 and is_integer(v) and v >= @min_i64 and v <= @max_i64 ->
         fit_known_fields(fs, map, limits, <<payload::binary, 1, v::signed-64>>, bytes)
 
-      %{^k => true} when type == :boolean ->
+      {:ok, true} when type == :boolean ->
         fit_known_fields(fs, map, limits, <<payload::binary, 1, 1>>, bytes)
 
-      %{^k => false} when type == :boolean ->
+      {:ok, false} when type == :boolean ->
         fit_known_fields(fs, map, limits, <<payload::binary, 1, 0>>, bytes)
 
-      %{^k => v} when type == :string and is_binary(v) ->
+      {:ok, v} when type == :string and is_binary(v) ->
         len = byte_size(v)
 
         if len <= limits.max_string_bytes and String.valid?(v, :fast_ascii) do
