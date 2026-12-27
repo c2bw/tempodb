@@ -81,11 +81,36 @@ log is kept. The test is "a flush right after recovery keeps the empty log that 
 ## Not verified
 
 - Loss of power, crash of the kernel, and drives that ignore `fsync`.
-- arm64, musl, xfs, btrfs, f2fs and zfs.
-- The CI workflow on GitHub.
+- arm64, xfs, btrfs, f2fs and zfs. On musl only the package in a new application.
+- The release workflow on GitHub, and the libraries for arm64, which only it can build.
 - Behavior over days of real time, with thousands of files, or with very many series.
 - Cold reads, meaning without the page cache.
 - Backups to network or removable file systems.
+
+## The native library, and releases
+
+A checkout builds the library from source, for which it needs Rust. The package from Hex downloads it from the release on
+GitHub and compares it with the checksums in the package. `lib/tempo_db/native_build.ex` decides that.
+
+To release a version:
+
+1. Set `@version` in `mix.exs`, and rename "Unreleased" in `CHANGELOG.md` to the version. If the crates changed, run
+   `python3 scripts/third_party_notices.py`.
+2. Push that, and start the Release workflow by hand if the build has changed. It does all but the release.
+3. Push the tag, such as `v1.2.3`. The workflow runs the tests, builds the four libraries, installs the package with them on
+   Debian and Alpine without Rust, makes the release, and installs it again as users will.
+4. Take `checksum-Elixir.TempoDB.Native.exs` from the artifact "package" of that run into a clean checkout of the tag, and run
+   `mix hex.publish`. Remove the file afterwards, or the checkout does not build its library from source. Hex refuses
+   to make a package without it.
+
+An archive of a release must never change, because published packages have its checksum. After a mistake, release a
+new version.
+
+The parts also run here, with Docker, but only for the processor of the machine:
+
+    scripts/build_library.sh x86_64-unknown-linux-musl DIR
+    elixir scripts/checksums.exs DIR                # needs the libraries of all four systems
+    scripts/consumer_in_docker.sh elixir:1.20-otp-29-alpine PACKAGE.tar DIR
 
 ## Seeds
 

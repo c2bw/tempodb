@@ -21,7 +21,8 @@ end
 ```
 
 It needs Elixir 1.17 and OTP 27 or later, and Linux with `flock` from util-linux, which common
-distributions have. Vortex comes with a precompiled native library for glibc and musl on x86-64 and arm64.
+distributions have. TempoDB and Vortex come with precompiled native libraries for glibc and musl on x86-64 and
+arm64, so you need no Rust. A dependency from Git builds that of TempoDB from source, which needs [Rust](https://rustup.rs).
 
 ## Start
 

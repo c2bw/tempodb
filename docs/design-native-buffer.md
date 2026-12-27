@@ -183,7 +183,7 @@ Each step ends with the whole suite, and a commit.
 5. **Measurements** against the goals. If a goal is missed, the work stops here for a decision.
 6. **The release pipeline** of [design-native](design-native.md), for both functions.
 
-Until step 6 is done this branch needs Rust to compile, and nothing is released from it.
+All steps are done. The first release needs a run of the workflow, which only GitHub can do.
 
 ## Results of step 5
 

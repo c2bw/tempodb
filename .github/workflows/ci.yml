@@ -1,6 +1,11 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  # A release runs this for its tag.
+  workflow_call:
 
 permissions:
   contents: read
@@ -35,6 +40,12 @@ jobs:
       - run: mix test
       - if: matrix.checks
         run: mix format --check-formatted
+      - if: matrix.checks
+        name: The native library
+        run: |
+          (cd native/tempo_db_nif && cargo fmt -- --check && cargo clippy --locked -- -D warnings)
+          (cd native/tempo_db_nif && cargo fetch --locked)
+          python3 scripts/third_party_notices.py --check
       - if: matrix.checks
         run: MIX_ENV=dev mix do deps.get + docs --warnings-as-errors
       - if: matrix.checks

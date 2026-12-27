@@ -59,3 +59,9 @@ Whole calls of `write_batch/3` with 10,000 points, on ext4 with real `fsync`, as
 With 1,000 points and fewer, whole calls took about as long as before, so batches of less than 100 stay in Elixir.
 Reading tuples without an allocation, which needs `unsafe`, did not help. Step 2 comes after the native buffer, which gains
 more and needs the same pipeline.
+
+## Result of step 2
+
+The pipeline is `.github/workflows/release.yml`, described in [development](development.md). It installs the package with the new
+libraries before it makes the release, and again from the release. On x86-64 all its parts were run by hand, with glibc and
+musl, also with a damaged archive, which is refused. The workflow itself and arm64 have not run yet.

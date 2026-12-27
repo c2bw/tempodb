@@ -33,6 +33,7 @@ defmodule TempoDB.MixProject do
     [
       {:vortex, "~> 0.1.8"},
       {:rustler, "~> 0.38.0", runtime: false},
+      {:rustler_precompiled, "~> 0.10"},
       {:downsampler, "~> 0.2.1"},
       {:telemetry, "~> 1.3"},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false},
@@ -41,13 +42,21 @@ defmodule TempoDB.MixProject do
   end
 
   defp package do
+    # Listed even if it is missing, so that Hex refuses to build a package without it. Only scripts/consumer.sh, which
+    # builds the library from source, may leave it out.
+    checksums =
+      if System.get_env("TEMPO_DB_PACKAGE_WITHOUT_CHECKSUMS") == "1",
+        do: [],
+        else: ["checksum-Elixir.TempoDB.Native.exs"]
+
     [
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url},
       files: ~w(lib native/tempo_db_nif/src native/tempo_db_nif/Cargo.toml
-           native/tempo_db_nif/Cargo.lock mix.exs .formatter.exs README.md CHANGELOG.md LICENSE
+           native/tempo_db_nif/Cargo.lock native/tempo_db_nif/.cargo/config.toml
+           THIRD_PARTY_NOTICES.txt mix.exs .formatter.exs README.md CHANGELOG.md LICENSE
            docs/architecture.md docs/compatibility.md docs/storage-format.md
-           docs/troubleshooting.md)
+           docs/troubleshooting.md) ++ checksums
     ]
   end
 

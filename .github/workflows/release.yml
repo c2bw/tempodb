@@ -1,0 +1,124 @@
+name: Release
+
+# A tag of a version builds the native libraries, installs the package with them where there is no Rust, and only then
+# makes the release on GitHub. Publishing on Hex stays a step by hand, see docs/development.md. Started by hand, it does all
+# but the release.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - if: github.ref_type == 'tag'
+        name: The tag is the version, and the changelog has it
+        run: |
+          version=$(sed -n 's/^  @version "\(.*\)"$/\1/p' mix.exs)
+          test "$GITHUB_REF_NAME" = "v$version"
+          grep -qx "## $version" CHANGELOG.md
+
+  test:
+    needs: check
+    uses: ./.github/workflows/ci.yml
+
+  library:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          # The oldest runners, because a library needs at least the glibc that it was built with.
+          - {os: ubuntu-22.04, target: x86_64-unknown-linux-gnu}
+          - {os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu}
+          - {os: ubuntu-24.04, target: x86_64-unknown-linux-musl}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/build_library.sh ${{ matrix.target }} archives
+      - uses: actions/upload-artifact@v4
+        with:
+          name: library-${{ matrix.target }}
+          path: archives
+          if-no-files-found: error
+
+  package:
+    needs: library
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with: {elixir-version: "1.20", otp-version: "29"}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: library-*
+          path: archives
+          merge-multiple: true
+      - run: mix local.hex --force && mix deps.get --check-locked
+      - run: elixir scripts/checksums.exs archives
+      - run: mix hex.build --output package/tempo_db.tar && cp checksum-*.exs package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archives
+          path: archives
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: package
+
+  # Without Rust, and with the archives from above.
+  install:
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+        image: ["elixir:1.17-otp-27-slim", "elixir:1.20-otp-29-alpine"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: archives, path: archives}
+      - uses: actions/download-artifact@v4
+        with: {name: package, path: package}
+      - run: scripts/consumer_in_docker.sh ${{ matrix.image }} package/tempo_db.tar archives
+
+  release:
+    needs: [test, install]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: archives, path: archives}
+      # Fails if the release exists: what people may have downloaded must never change.
+      - run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "See the [changelog](https://hexdocs.pm/tempo_db/changelog.html)." archives/*.tar.gz
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # As users will: the package downloads the library from the release and compares its checksum.
+  installed:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+        image: ["elixir:1.17-otp-27-slim", "elixir:1.20-otp-29-alpine"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: package, path: package}
+      - run: scripts/consumer_in_docker.sh ${{ matrix.image }} package/tempo_db.tar

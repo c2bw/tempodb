@@ -40,17 +40,19 @@ Make a `TempoDB.backup/2` before you change to a new release. The release that m
 | The same kernel, Debian 12 container, overlayfs, Elixir 1.17.3, OTP 27.3.4 | All tests |
 | tmpfs | Only a test with a full disk. It keeps nothing over a restart of the machine |
 | ext2, ext3, xfs, btrfs, f2fs, zfs | Accepted, not tested |
-| arm64, musl | Not tested. The native libraries support them. Alpine needs the package `util-linux`, because `flock` of BusyBox lacks options |
+| musl | Only the package in a new application, on Alpine with x86-64. Alpine needs the package `util-linux`, because `flock` of BusyBox lacks options |
+| arm64 | Not tested. The native libraries support it |
 | Network and FUSE file systems | Refused |
 | macOS, Windows | Refused |
 
 **Loss of power was not tested on any of them.** What an acknowledged write rests on is in the
 [architecture notes](architecture.md#what-durability-rests-on).
 
-Two dependencies have precompiled native libraries:
+TempoDB and two dependencies have precompiled native libraries:
 
 | Library | Tested | Used for |
 | --- | --- | --- |
+| TempoDB | NIF 2.16 | Everything. On other systems it compiles with a warning, and no database opens. `TEMPO_DB_BUILD_FROM_SOURCE=1` builds it with Rust |
 | Vortex | 0.1.8, NIF 2.16 | All files with data |
 | Downsampler | 0.2.1 | Queries with `:downsample` only. Needs glibc 2.34 or later, or musl. Without the library these queries return `:native_unavailable` |
 

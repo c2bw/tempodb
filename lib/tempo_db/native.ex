@@ -2,26 +2,70 @@ defmodule TempoDB.Native do
   @moduledoc false
   # The functions of `native/tempo_db_nif`. Without the library each returns the error of `status/0`, and no database opens.
 
-  use Rustler, otp_app: :tempo_db, crate: "tempo_db_nif"
-
-  # After Rustler, whose function loads the library.
-  @before_compile __MODULE__.Load
+  alias TempoDB.NativeBuild
 
   # A module whose `@on_load` fails does not exist, and a release that loads all modules first would not start. So
   # this keeps the reason and goes on.
   defmodule Load do
     @moduledoc false
-    defmacro __before_compile__(_env) do
-      quote do
-        defoverridable rustler_init: 0
+    defmacro __before_compile__(env) do
+      load =
+        Enum.find(
+          [:load_rustler_precompiled, :rustler_init],
+          &Module.defines?(env.module, {&1, 0})
+        )
 
-        def rustler_init do
+      quote do
+        defoverridable [{unquote(load), 0}]
+
+        def unquote(load)() do
           :persistent_term.put(__MODULE__, super())
           :ok
         end
       end
     end
   end
+
+  version = Mix.Project.config()[:version]
+  root = Path.expand("../..", __DIR__)
+
+  # Also while the file is missing, so that adding it compiles this module again.
+  @external_resource Path.join(root, NativeBuild.checksum_file())
+
+  force_source? =
+    System.get_env("TEMPO_DB_BUILD_FROM_SOURCE") in ["1", "true"] or
+      System.get_env("RUSTLER_PRECOMPILED_FORCE_BUILD_ALL") in ["1", "true"] or
+      Application.compile_env(:rustler_precompiled, :force_build_all, false) == true or
+      Application.compile_env(:rustler_precompiled, [:force_build, :tempo_db], false) == true
+
+  linux? = :os.type() == {:unix, :linux}
+  host = RustlerPrecompiled.target()
+
+  case NativeBuild.choose!(root, version, force_source?, host, linux?) do
+    {:none, reason} ->
+      IO.warn(
+        "TempoDB has no precompiled library for this system, so no database opens on it. " <>
+          NativeBuild.instructions(),
+        []
+      )
+
+      @on_load :rustler_init
+      @no_library {:error, reason}
+      def rustler_init, do: @no_library
+
+    build ->
+      use RustlerPrecompiled,
+        otp_app: :tempo_db,
+        crate: "tempo_db_nif",
+        base_url: "https://github.com/c2bw/tempodb/releases/download/v#{version}",
+        version: version,
+        nif_versions: [NativeBuild.nif_version()],
+        targets: NativeBuild.targets(),
+        force_build: build == :source
+  end
+
+  # After Rustler, whose function loads the library.
+  @before_compile __MODULE__.Load
 
   @doc "`:ok`, or an error with the reason why there is no library."
   def status do
