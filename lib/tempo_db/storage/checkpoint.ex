@@ -26,7 +26,7 @@ defmodule TempoDB.Storage.Checkpoint do
           day: day,
           rollup: nil,
           size: if(Pack.few?(count), do: :small, else: :large),
-          read: & &1.(Buffer.chunks(buffer, id, day, @chunk_rows, @chunk_bytes)),
+          read: & &1.(Buffer.chunks(buffer, schema, day, @chunk_rows, @chunk_bytes)),
           check: &same_rows(&1, count)
         }
       end

@@ -5,6 +5,7 @@
 //! There are three locks. `writer` is held for a whole insert. The lock of the table is held to look something up, and
 //! never while its holder waits for a bucket. A reader may take it while it holds a bucket. So nobody waits in a circle.
 
+mod pack;
 mod sums;
 
 use std::collections::{BTreeMap, HashMap};

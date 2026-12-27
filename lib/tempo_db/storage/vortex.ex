@@ -140,9 +140,12 @@ defmodule TempoDB.Storage.Vortex do
   @set_values 32
   @set_bytes 512
 
+  @doc "How many values of a tag, and bytes of them, are kept to tell what is in a file."
+  def set_limits, do: {@set_values, @set_bytes}
+
   @doc """
-  Writes and syncs a new file from chunks, which are lists of rows, or `{:table, array, tag_sets}` with
-  a table of `sort_together/1`. Returns their statistics, and the values of each tag, or nil for a tag
+  Writes and syncs a new file from chunks, which are lists of rows, those of `TempoDB.Buffer.chunks/5`, or
+  `{:table, array, tag_sets}` with a table of `sort_together/1`. Returns their statistics, and the values of each tag, or nil for a tag
   with many.
   """
   def write(path, schema, metadata, chunks) do
@@ -314,8 +317,15 @@ defmodule TempoDB.Storage.Vortex do
       {:table, array, found}, {:ok, stats, sets, acc} ->
         with {:ok, more} <- table_stats(array, path),
              {:ok, acc} <- fun.(array, acc) do
-          sets = Enum.zip_with(found, sets, &(&1 && add_values(&1, &2)))
-          {:cont, {:ok, join_stats(stats, more), sets, acc}}
+          {:cont, {:ok, join_stats(stats, more), join_sets(found, sets), acc}}
+        else
+          error -> {:halt, error}
+        end
+
+      {:packed, _, _, _, _, found} = packed, {:ok, stats, sets, acc} ->
+        with {:ok, array, more} <- packed_table(packed, columns, path),
+             {:ok, acc} <- fun.(array, acc) do
+          {:cont, {:ok, join_stats(stats, more), join_sets(found, sets), acc}}
         else
           error -> {:halt, error}
         end
@@ -332,6 +342,29 @@ defmodule TempoDB.Storage.Vortex do
     |> case do
       {:ok, stats, sets, acc} -> {:ok, stats, Enum.map(sets, &(&1 && Enum.sort(&1))), acc}
       error -> error
+    end
+  end
+
+  # A set is nil for a tag with many values.
+  defp join_sets(found, sets), do: Enum.zip_with(found, sets, &(&1 && add_values(&1, &2)))
+
+  defp packed_table({:packed, stats, {times, seqs}, tags, fields, _}, columns, path) do
+    {rows, min_ts, max_ts, min_seq, max_seq} = stats
+
+    arrays =
+      Enum.zip_with(columns, [{times, nil, nil}, {seqs, nil, nil} | tags ++ fields], fn
+        {name, type}, {data, offsets, valid} ->
+          {name, Array.from_buffer(data, type, offsets: offsets, validity: valid)}
+      end)
+
+    with nil <-
+           Enum.find_value(arrays, fn {_, made} -> if match?({:error, _}, made), do: made end),
+         table = for({name, {:ok, array}} <- arrays, do: {name, array}),
+         {:ok, array} <- Array.from_columns(table, schema: columns) do
+      more = %{rows: rows, min_ts: min_ts, max_ts: max_ts, min_seq: min_seq, max_seq: max_seq}
+      {:ok, array, more}
+    else
+      error -> translate(error, path)
     end
   end
 

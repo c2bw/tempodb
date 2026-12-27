@@ -320,8 +320,11 @@ defmodule TempoDB.EtsBuffer do
         end
     end)
     |> Stream.reject(&(&1 == []))
-    |> Stream.flat_map(&split(&1, max_bytes))
+    |> split_blocks(max_bytes)
   end
+
+  @doc "Splits lists of rows into chunks of at most so many bytes, or of one row."
+  def split_blocks(blocks, max_bytes), do: Stream.flat_map(blocks, &split(&1, max_bytes))
 
   defp split(rows, max_bytes) do
     Enum.chunk_while(

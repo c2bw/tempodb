@@ -106,6 +106,19 @@ up to 1.2 times, and of one host up to 1.3 times, which are at most 0.4 ms. Sums
 A sum of a whole bucket is still made on its own before it is added to the others, where windows and buckets fit into each
 other. The last digits of a sum of floats depend on that, so it stays as it was.
 
+Step 4 made the chunks of a flush packed columns, with the same ends as before. The tests compare the files with those
+from rows: types, values, statistics and tag values are the same. In small files Vortex can also keep the bytes of
+strings of up to 12 bytes that share a column with longer ones, which are not used. Flushes, without other load:
+
+| Points | 1 field | 5 fields |
+| --- | --- | --- |
+| 10,000 | 48 → 38 ms | 70 → 35 ms |
+| 50,000 | 100 → 77 ms | 245 → 57 ms |
+| 200,000 | 342 → 87 ms | 690 → 138 ms |
+
+With 1,000 points most of the time is for the disk, and nothing changed. The VM needed at most 3 MB more during a flush, and
+up to 18 MB before.
+
 ### Locks and schedulers
 
 The table has a lock for its buckets and dictionary, held for a lookup only. Each bucket has one, which a sum holds for

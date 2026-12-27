@@ -10,6 +10,7 @@ defmodule TempoDB.Buffer do
   # for a table that is gone.
 
   alias TempoDB.{Native, Point, Schema, Segment}
+  alias TempoDB.Storage.Vortex
 
   @enforce_keys [:table]
   # `bytes` is the estimate that options and telemetry use. It is far above what rows take here, but not if only a few
@@ -175,35 +176,32 @@ defmodule TempoDB.Buffer do
   @doc "The number of rows, also after `delete/1`."
   def size(table), do: Native.buffer_size(table)
 
-  @doc "Streams the rows of one measurement and day in chunks that are bounded in rows and bytes."
-  def chunks(%__MODULE__{table: table, last_seq: last_seq}, id, day, max_rows, max_bytes) do
+  @doc """
+  Streams the rows of the measurement of a schema on one day, in chunks that are bounded in rows and bytes. `schema` is
+  the newest one.
+
+  A chunk is `{:packed, stats, keys, tags, fields, sets}`, for `TempoDB.Storage.Vortex.write/4`.
+  """
+  def chunks(%__MODULE__{} = buffer, schema, day, max_rows, max_bytes) do
     {from, to} = Segment.day_range(day)
-    query = query(id, from, to, last_seq, [], max_rows)
+    rows = {schema.id, from, to, buffer.last_seq}
+    shape = {length(schema.tags), Enum.map(schema.fields, &elem(&1, 1))}
+    overhead = Point.overhead(0)
+    more = Point.overhead(1) - overhead
 
-    query
-    |> start()
-    |> Stream.unfold(fn
-      :done -> nil
-      place -> read(table, query, place)
-    end)
-    |> Stream.flat_map(&split(&1, max_bytes))
-  end
+    # Chunks that end early for their bytes do not move the ends of those after `max_rows`. So files are as they were
+    # when rows were read and then split.
+    Stream.unfold({{from, 0}, max_rows}, fn {place, left} ->
+      limits = {left, max_bytes, overhead, more}
 
-  defp split(rows, max_bytes) do
-    Enum.chunk_while(
-      rows,
-      {[], 0},
-      fn row, {chunk, bytes} ->
-        size = Schema.row_bytes(row)
-
-        if chunk != [] and bytes + size > max_bytes,
-          do: {:cont, Enum.reverse(chunk), {[row], size}},
-          else: {:cont, {[row | chunk], bytes + size}}
-      end,
-      fn
-        {[], _} -> {:cont, nil}
-        {chunk, _} -> {:cont, Enum.reverse(chunk), nil}
+      with {{stats, keys, tags, fields, sets}, place} <-
+             Native.buffer_pack(buffer.table, rows, place, shape, limits, Vortex.set_limits()) do
+        left = left - elem(stats, 0)
+        next = {place, if(left == 0, do: max_rows, else: left)}
+        {{:packed, stats, keys, tags, fields, sets}, next}
+      else
+        :done -> nil
       end
-    )
+    end)
   end
 end

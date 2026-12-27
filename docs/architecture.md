@@ -189,7 +189,8 @@ An error at that step can mean either state, so the instance stops and recovery 
 
 A flush makes a table for each measurement and day. As files of their own, 100 of them took over a second, most
 of it for building and syncing one after another, and the manifest grew with each. So small ones of a day go
-into one pack, built several at a time and synced once. The manifest has one entry for a pack, and its index
+into one pack, built several at a time and synced once. The native library hands the points over as packed columns, in
+chunks of up to 8,192 rows or 4 MiB, and no row becomes a term of Elixir. The manifest has one entry for a pack, and its index
 has the rest. The [design](https://github.com/c2bw/tempodb/blob/main/docs/design-packed-files.md) has the measurements and what else was considered.
 
 ### Nothing is guessed

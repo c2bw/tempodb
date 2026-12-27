@@ -3,8 +3,8 @@ defmodule TempoDB.BufferTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias TempoDB.{Buffer, EtsBuffer, Native, Schema}
-  alias TempoDB.Storage.Codec
+  alias TempoDB.{Buffer, EtsBuffer, Native, Schema, Segment}
+  alias TempoDB.Storage.{Codec, Vortex}
 
   @minute 60_000_000
   @i64 0x7FFFFFFFFFFFFFFF
@@ -70,6 +70,30 @@ defmodule TempoDB.BufferTest do
     if next == :done,
       do: done |> Enum.reverse() |> Enum.concat(),
       else: read_all(module, table, query, next, done)
+  end
+
+  # Files with the same types, values and statistics, and the values of tags. Their bytes can differ if a column has
+  # short and long strings, as Vortex then keeps the bytes of the short ones in small files.
+  defp same_file!(schema, chunks, wanted) do
+    [{known, content}, other] =
+      for chunks <- [chunks, wanted] do
+        {:ok, bytes, stats, sets} = Vortex.build(schema, chunks)
+        {:ok, file} = Elixir.Vortex.open({:binary, bytes})
+        {:ok, table} = Elixir.Vortex.collect(file)
+        columns = Elixir.Vortex.Array.to_columns!(table, structs: false)
+        {{stats, sets}, exact({Elixir.Vortex.Array.dtype(table), columns})}
+      end
+
+    assert {known, content} == other
+    known
+  end
+
+  # What each call returns, apart.
+  defp blocks(_table, _query, :done), do: []
+
+  defp blocks(table, query, place) do
+    {rows, next} = Buffer.read(table, query, place)
+    [rows | blocks(table, query, next)]
   end
 
   # ETS keeps rows as short as they were. `==` would take 1 for 1.0, and 0.0 for -0.0.
@@ -194,10 +218,16 @@ defmodule TempoDB.BufferTest do
 
       for {{id, day}, count} <- ets.partitions,
           {rows, bytes} <- [{8192, 4_000_000}, {7, 2_000}] do
-        chunks = Enum.to_list(Buffer.chunks(native, id, day, rows, bytes))
-        assert chunks |> Enum.map(&length/1) |> Enum.sum() == count
-        assert Enum.all?(chunks, &(length(&1) <= rows))
-        same!(Enum.concat(chunks), Enum.concat(EtsBuffer.chunks(ets.table, id, day, rows, bytes)))
+        {from, to} = Segment.day_range(day)
+        last = batches |> Enum.map(&elem(&1, 0)) |> Enum.max(fn -> 0 end)
+        schema = schemas(last)[id]
+        query = query(%{id: id, from: from, to: to, count: rows})
+        # Rows from the library, as those of ETS are shorter if they are from before a column.
+        wanted = EtsBuffer.split_blocks(blocks(native.table, query, Buffer.start(query)), bytes)
+        same!(Enum.concat(wanted), Enum.concat(EtsBuffer.chunks(ets.table, id, day, rows, bytes)))
+        chunks = Enum.to_list(Buffer.chunks(native, schema, day, rows, bytes))
+        assert Enum.map(chunks, &(&1 |> elem(1) |> elem(0))) == Enum.map(wanted, &length/1)
+        assert %{rows: ^count} = same_file!(schema, chunks, wanted) |> elem(0)
       end
 
       EtsBuffer.delete(ets)
@@ -602,6 +632,48 @@ defmodule TempoDB.BufferTest do
     buffer = insert!(Buffer.new(), rows, schemas(0))
     assert buffer.overhead < buffer.bytes / 100
     assert buffer.bytes > 3 * Native.buffer_memory(buffer.table)
+  end
+
+  describe "chunks for a file" do
+    test "are as from rows, also with many tag values and late points" do
+      :rand.seed(:exsss, {7, 8, 9})
+      word = fn -> String.duplicate("é", :rand.uniform(40)) end
+
+      for {values, sets?} <- [{40, false}, {32, true}] do
+        rows =
+          for n <- 1..6_000 do
+            tags = {"h#{rem(n, values)}", Enum.random([nil, "x"]), nil}
+
+            fields =
+              {n / 7, Enum.random([nil, n]), word.(), Enum.random([nil, true, false]), -0.0}
+
+            {1, :rand.uniform(60 * @minute), tags, fields}
+          end
+
+        buffer = insert!(Buffer.new(), rows, schemas(2))
+        schema = schemas(2)[1]
+        query = query(%{id: 1, from: 0, to: 1440 * @minute, count: 2_500})
+        wanted = EtsBuffer.split_blocks(blocks(buffer.table, query, {0, 0}), 400_000)
+        chunks = Enum.to_list(Buffer.chunks(buffer, schema, 0, 2_500, 400_000))
+        assert Enum.map(chunks, &(&1 |> elem(1) |> elem(0))) == Enum.map(wanted, &length/1)
+        # Some end for their bytes, and some for their rows.
+        assert length(chunks) > 3
+        assert {_, [hosts, ["x"], []]} = same_file!(schema, chunks, wanted)
+        assert is_list(hosts) == sets?
+      end
+    end
+
+    test "have only the rows of their view, and end with the buffer" do
+      rows = for n <- 1..10, do: {9, 11 - n, {}, {n}}
+      buffer = insert!(Buffer.new(), rows, schemas(0))
+      view = Buffer.chunks(%{buffer | last_seq: 4}, @bare, 0, 3, 10_000)
+      stats = Enum.map(view, &elem(&1, 1))
+      # Rows, first and last time, lowest and highest sequence.
+      assert stats == [{3, 7, 9, 2, 4}, {1, 10, 10, 1, 1}]
+      assert Enum.to_list(Buffer.chunks(buffer, @bare, 1, 3, 10_000)) == []
+      Buffer.delete(buffer)
+      assert_raise ArgumentError, fn -> Enum.to_list(view) end
+    end
   end
 
   test "readers see whole batches while a writer adds late points" do
