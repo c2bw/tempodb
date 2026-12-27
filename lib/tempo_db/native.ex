@@ -41,4 +41,20 @@ defmodule TempoDB.Native do
   `:fallback` for all that does not fit.
   """
   def fit_batch(_entries, _ids, _schemas, _limits, _now), do: :persistent_term.get(__MODULE__)
+
+  # The functions of `TempoDB.NativeBuffer`. Those with `short` stay on a normal scheduler, and return `:busy` where
+  # they would have to wait.
+  def buffer_new, do: :persistent_term.get(__MODULE__)
+  def buffer_delete(_buffer), do: :persistent_term.get(__MODULE__)
+  def buffer_insert(_buffer, _payload, _counts, _shapes), do: :persistent_term.get(__MODULE__)
+
+  def buffer_insert_short(_buffer, _payload, _counts, _shapes),
+    do: :persistent_term.get(__MODULE__)
+
+  def buffer_read(_buffer, _query, _wanted, _place), do: :persistent_term.get(__MODULE__)
+  def buffer_read_short(_buffer, _query, _wanted, _place), do: :persistent_term.get(__MODULE__)
+  def buffer_span(_buffer, _id, _from, _to), do: :persistent_term.get(__MODULE__)
+  def buffer_span_short(_buffer, _id, _from, _to), do: :persistent_term.get(__MODULE__)
+  def buffer_size(_buffer), do: :persistent_term.get(__MODULE__)
+  def buffer_memory(_buffer), do: :persistent_term.get(__MODULE__)
 end

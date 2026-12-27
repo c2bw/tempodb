@@ -11,9 +11,9 @@ use rustler::{Atom, Binary, Encoder, Env, Error, NewBinary, Term, TermType};
 use crate::atoms;
 
 /// The length of a tag that is absent. No string may be so long.
-const ABSENT: usize = u32::MAX as usize;
+pub const ABSENT: usize = u32::MAX as usize;
 
-enum Stop {
+pub enum Stop {
     /// The batch is not of the simple kind.
     Fallback,
     /// A point has no time, and the time of the clock was not given.
@@ -27,10 +27,10 @@ impl From<Error> for Stop {
     }
 }
 
-type Fit<T> = Result<T, Stop>;
+pub type Fit<T> = Result<T, Stop>;
 
-#[derive(Clone, Copy)]
-enum Type {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Type {
     Int,
     Float,
     Text,
@@ -69,7 +69,7 @@ impl<'a> Known<'a> {
     }
 }
 
-fn kind_of(atom: Atom) -> Fit<Type> {
+pub fn kind_of(atom: Atom) -> Fit<Type> {
     if atom == atoms::float64() {
         Ok(Type::Float)
     } else if atom == atoms::int64() {

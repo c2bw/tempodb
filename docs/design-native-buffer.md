@@ -1,6 +1,6 @@
 # Design: points in memory, in the native library
 
-Draft of 2026-12-27, not approved yet. It replaces the ETS table of `TempoDB.Buffer` with columns in Rust. The library
+Approved on 2026-12-27. It replaces the ETS table of `TempoDB.Buffer` with columns in Rust. The library
 itself, its build and its release are in [design-native](design-native.md).
 
 ## Why
@@ -128,8 +128,11 @@ counted on the way, for `:max_buffer_bytes`.
 ### Limits on memory
 
 `:flush_bytes` and `:max_buffer_bytes` use an estimate that was measured for ETS. It stays, so that no instance flushes
-at other times after an update. The columns take less than that, and a test checks this also for strings that are
-all different.
+at other times after an update. The columns take less than that, also for strings that are all different.
+
+That is not so for sparse points. A bucket and its columns take some memory whatever is in them: with one point of 50
+fields in each bucket, step 1 measured 8 KB for a point, and the estimate is 1.5 KB. So the buffer also counts what
+its buckets and different tag values take, and `:max_buffer_bytes` limits both together. For points that share buckets this adds next to nothing.
 
 ### Safety
 
