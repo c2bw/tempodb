@@ -295,4 +295,127 @@ defmodule TempoDB.ImportTest do
     assert {:error, {:expired, _}} = TempoDB.import(db, "m", path)
     TempoDB.close(db)
   end
+
+  # How many points the process of an instance fits to the schema while a function runs.
+  defp fitted_by(db, function) do
+    test = self()
+    collector = spawn_link(fn -> count_calls(test, 0) end)
+    session = :trace.session_create(:import, collector, [])
+    :trace.process(session, db, true, [:call])
+    :trace.function(session, {TempoDB.Schema, :fit, 3}, true, [])
+    result = function.()
+    reference = :trace.delivered(session, db)
+    receive do: ({:trace_delivered, ^db, ^reference} -> :ok)
+    :trace.session_destroy(session)
+    send(collector, :stop)
+    receive do: ({:calls, count} -> {result, count})
+  end
+
+  defp count_calls(test, count) do
+    receive do
+      {:trace, _, :call, _} -> count_calls(test, count + 1)
+      :stop -> send(test, {:calls, count})
+    end
+  end
+
+  @tag :capture_log
+  test "the instance does not fit points to a schema that is known", %{tmp_dir: dir} do
+    db = open(dir)
+    # The names in the file are in another order, it has nulls, and it lacks a tag and two fields.
+    point =
+      {"m", %{z: 1, a: 1.5, s: "x", gone: true},
+       [tags: %{y: "1", b: "2", none: "3"}, timestamp: 0]}
+
+    :ok = TempoDB.write_batch(db, [point])
+    count = 20_000
+    every = fn n, fun -> for i <- 1..count, do: if(rem(i, n) != 0, do: fun.(i)) end
+    text = {:nullable, :utf8}
+
+    path =
+      file(dir, [
+        {"z", {:nullable, :i64}, every.(3, & &1)},
+        {"y", text, every.(5, &"y#{rem(&1, 9)}")},
+        {"s", text, every.(7, &"é#{&1}")},
+        time(for i <- 1..count, do: @start + rem(i * 7, count) * @second),
+        {"b", text, every.(2, &"b#{rem(&1, 4)}")}
+      ])
+
+    import = fn -> TempoDB.import(db, "m", path, tags: ["y", "b"]) end
+    assert {{:ok, %{points: ^count}}, 0} = fitted_by(db, import)
+
+    wanted =
+      Enum.sort(
+        for i <- 1..count do
+          value = fn n, value -> if rem(i, n) != 0, do: value end
+
+          tags =
+            for {k, v} <- [{"y", value.(5, "y#{rem(i, 9)}")}, {"b", value.(2, "b#{rem(i, 4)}")}],
+                v,
+                into: %{},
+                do: {k, v}
+
+          fields = %{"z" => value.(3, i), "s" => value.(7, "é#{i}"), "a" => nil, "gone" => nil}
+          {@start + rem(i * 7, count) * @second, i, tags, fields}
+        end
+      )
+
+    check = fn db ->
+      range = {@start, @start + count * @second}
+      assert {:ok, found} = TempoDB.query(db, "m", range: range)
+
+      assert Enum.map(found, &{DateTime.to_unix(&1.timestamp, :microsecond), &1.tags, &1.fields}) ==
+               Enum.map(wanted, fn {time, _, tags, fields} -> {time, tags, fields} end)
+    end
+
+    check.(db)
+    # From the log, and then from files.
+    monitor = Process.monitor(db)
+    Process.unlink(db)
+    Process.exit(db, :kill)
+    receive do: ({:DOWN, ^monitor, _, _, _} -> :ok)
+    db = open(dir, "db", lock_timeout: 5_000)
+    check.(db)
+    :ok = TempoDB.maintain(db)
+    check.(db)
+    assert {:ok, _} = TempoDB.verify(db)
+    TempoDB.close(db)
+  end
+
+  test "goes on when the measurement gets columns meanwhile", %{tmp_dir: dir} do
+    db = open(dir)
+    count = 60_000
+    path = file(dir, [time(Enum.to_list(@start..(@start + count - 1))), {"n", :i64, 1..count}])
+    :ok = TempoDB.write(db, "m", %{n: 0}, timestamp: 0)
+    before = @start - 1
+
+    writer =
+      Task.async(fn ->
+        for i <- 1..40 do
+          fields = %{:n => 0, "new#{i}" => i}
+          :ok = TempoDB.write(db, "m", fields, tags: %{"t#{rem(i, 9)}" => "x"}, timestamp: 0)
+        end
+      end)
+
+    assert {:ok, %{points: ^count}} = TempoDB.import(db, "m", path)
+    Task.await(writer)
+
+    assert {:ok, %{fields: %{"n" => found}, tags: %{"t1" => tags}}} =
+             TempoDB.columns(db, "m", range: {before, @start + count}, select: ["n"])
+
+    assert found == Enum.to_list(1..count)
+    assert Enum.uniq(tags) == [nil]
+    TempoDB.close(db)
+  end
+
+  test "a type that does not fit is refused, also in a measurement that is known", %{tmp_dir: dir} do
+    db = open(dir)
+    :ok = TempoDB.write(db, "m", %{n: 1.5}, timestamp: 0)
+    path = file(dir, [time(), {"n", :i64, [1, 2]}])
+
+    assert {:error, {:schema_conflict, %{field: "n", expected: :float64, actual: :int64}}} =
+             TempoDB.import(db, "m", path)
+
+    assert {:ok, [_]} = TempoDB.query(db, "m")
+    TempoDB.close(db)
+  end
 end

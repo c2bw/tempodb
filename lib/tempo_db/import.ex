@@ -5,16 +5,18 @@ defmodule TempoDB.Import do
   # Points cannot be deleted one by one, so half a file would be hard to get rid of. The file is therefore read
   # twice: first every row is checked, and only then the first one is written. The file stays open in between.
   #
-  # Checking takes several processes. While one batch is written, two others read what comes next.
+  # Checking takes several processes. While one batch is written, four others read what comes next. They also fit the
+  # points to the schema and encode them for the log, which would otherwise take most of the time of the instance.
 
-  alias TempoDB.{Client, Options, Point, Telemetry}
+  alias TempoDB.{Client, Options, Point, Schema, Telemetry}
+  alias TempoDB.Storage.Codec
   alias TempoDB.Storage.Vortex, as: Adapter
 
   @check_rows 65_536
   @batch_rows 8192
   # Fewer rows are read at once if they are larger than this together.
   @batch_bytes 16 * 1024 * 1024
-  @ahead 2
+  @ahead 4
   # A busy instance is asked again after so many milliseconds, for so long.
   @pause 5
   @patience 60_000
@@ -33,7 +35,7 @@ defmodule TempoDB.Import do
         with {:ok, plan} <- plan(columns, time, tags || known_tags(metadata), limits, path),
              plan = Map.merge(plan, %{file: file, path: path, limits: limits}),
              {:ok, bytes} <- check(plan),
-             {:ok, count} <- write_all(plan, bytes, &store(&1, &2, context, measurement)),
+             {:ok, count} <- write_all(plan, bytes, context, measurement),
              do: {:ok, %{points: count}}
       end)
     end
@@ -198,16 +200,20 @@ defmodule TempoDB.Import do
     end)
   end
 
-  defp write_all(plan, bytes, store) do
+  defp write_all(plan, bytes, context, measurement) do
     average = div(bytes, max(Adapter.count(plan.file), 1)) + 1
     rows = @batch_bytes |> div(average) |> min(@batch_rows) |> max(1)
     # The first batch is the last one of the list.
-    keep = fn points, batches -> Enum.reverse(batches(points, plan.limits), batches) end
+    keep = fn points, batches ->
+      points
+      |> batches(plan.limits)
+      |> Enum.reduce(batches, &[request(&1, context, measurement) | &2])
+    end
 
     plan
     |> read_ranges(rows, @ahead, &read(&1, plan, [], keep))
     |> reduce(0, fn
-      {:ok, batches}, count -> batches |> Enum.reverse() |> reduce(count, store)
+      {:ok, batches}, count -> batches |> Enum.reverse() |> reduce(count, &store(&1, &2, context))
       error, _ -> error
     end)
   end
@@ -371,11 +377,53 @@ defmodule TempoDB.Import do
     )
   end
 
-  defp store({points, count, bytes}, stored, context, measurement) do
+  # What the instance is asked for a batch. If the measurement has all of its columns, only the log and the memory are left
+  # to it. If not, or if a type differs, it works out the schema or the error. Should the schema get more columns until
+  # then, the instance sees that by its version.
+  defp request({points, count, bytes}, context, measurement) do
     points = for {time, tags, fields, _} <- points, do: {measurement, time, tags, fields}
+
+    request =
+      with %Schema{} = schema <- known(context, measurement),
+           {payload, first, rows} <- fit(points, schema, context.options, <<0::16>>, nil, []) do
+        %{id: id, version: version} = schema
+        {:write_fitted, %{id => version}, count, bytes, payload, %{id => first}, rows}
+      else
+        _ -> {:write, points, bytes}
+      end
+
+    {request, count, bytes}
+  end
+
+  defp known(%{epoch: table}, measurement) do
+    case :ets.lookup(table, :current) do
+      [{:current, %{ids: %{^measurement => id}, schemas: schemas}}] -> Map.fetch!(schemas, id)
+      _ -> nil
+    end
+  rescue
+    # The table goes when the instance stops.
+    ArgumentError -> nil
+  end
+
+  # The payload of a frame without new schemas, the lowest time, and the rows.
+  defp fit([], _, _, payload, first, rows), do: {payload, first, Enum.reverse(rows)}
+
+  defp fit([{_, time, _, _} = point | points], %{id: id} = schema, options, payload, first, rows) do
+    case Schema.fit(schema, point, options) do
+      {:ok, ^schema, tags, fields} ->
+        payload = Codec.row(payload, id, {{time, nil}, tags, fields})
+        first = if first == nil or time < first, do: time, else: first
+        fit(points, schema, options, payload, first, [{id, time, tags, fields} | rows])
+
+      _ ->
+        nil
+    end
+  end
+
+  defp store({request, count, bytes}, stored, context) do
     until = System.monotonic_time(:millisecond) + @patience
 
-    case write(context, points, count, bytes, until) do
+    case write(context, request, count, bytes, until) do
       :ok ->
         {:ok, stored + count}
 
@@ -387,14 +435,14 @@ defmodule TempoDB.Import do
     end
   end
 
-  defp write(context, points, count, bytes, until) do
+  defp write(context, request, count, bytes, until) do
     started = System.monotonic_time()
-    result = Client.call(context, {:write, points, bytes}, bytes)
+    result = Client.call(context, request, bytes)
     Telemetry.write(context.options, started, count, bytes, result)
 
     if result == {:error, :busy} and System.monotonic_time(:millisecond) < until do
       Process.sleep(@pause)
-      write(context, points, count, bytes, until)
+      write(context, request, count, bytes, until)
     else
       result
     end

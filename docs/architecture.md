@@ -96,6 +96,10 @@ why it reads the file twice: several processes check every row first. A file of 
 besides the time took 15 s to import and 4.4 s to export, with at most 470 and 421 MiB for the VM.
 `bench/compare/duckdb_files.exs` checks both ways with DuckDB.
 
+The processes that read the file for the second time also fit the points to the schema and encode them for the log. Only the
+first batches of a new measurement, or of one that lacks a column of the file, leave that to the coordinator. This was
+measured later and with other data: 345,600 points with five fields took 1.6 s in place of 2.5 s.
+
 ## Aggregates in parallel
 
 Vortex sums up each file on its own, and the caller adds up the results. Several files are read at once,
