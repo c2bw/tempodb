@@ -4,6 +4,10 @@
 
 ### Changed
 
+- **Points in memory are in a native library of TempoDB**, no longer in ETS. Without it, `open/2` returns
+  `{:error, {:native_unavailable, %{library: :tempo_db, reason: _}}}`.
+- `:max_buffer_bytes` also counts what few points in each five minutes take beyond their estimate. Such points are flushed
+  earlier than before.
 - **`:increase` without a rollup is three to five times as fast** for 10,000 points or more in files, alone or with
   `:count`. With few points for each window of a series, or with other aggregates beside it, it takes as long as before.
 - Aggregates with windows of one minute, or of others that divide five minutes, keep what they summed up of points in

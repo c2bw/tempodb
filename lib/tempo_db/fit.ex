@@ -17,18 +17,15 @@ defmodule TempoDB.Fit do
   @native_points 100
 
   @type fitted ::
-          {:fitted, non_neg_integer(), non_neg_integer(), map(), binary(), map(), [tuple()]}
+          {:fitted, non_neg_integer(), non_neg_integer(), map(), binary(), map()}
 
   @doc "Returns the fitted batch, or `:fallback` with the time of the clock if that was asked."
   @spec batch(term(), map(), map(), TempoDB.Options.t()) ::
           fitted() | {:fallback, integer() | nil}
   def batch(entries, ids, schemas, options) do
-    if many?(entries, @native_points) do
-      with {:error, _} <- native(entries, ids, schemas, options),
-           do: elixir(entries, ids, schemas, options)
-    else
-      elixir(entries, ids, schemas, options)
-    end
+    if many?(entries, @native_points),
+      do: native(entries, ids, schemas, options),
+      else: elixir(entries, ids, schemas, options)
   end
 
   defp many?(_, 0), do: true
@@ -47,7 +44,7 @@ defmodule TempoDB.Fit do
         now = options.clock.()
 
         case Native.fit_batch(entries, ids, schemas, limits, now) do
-          {:fitted, _, _, _, _, _, _} = done -> done
+          {:fitted, _, _, _, _, _} = done -> done
           _ -> {:fallback, now}
         end
 
@@ -61,7 +58,7 @@ defmodule TempoDB.Fit do
 
   @doc false
   def elixir(entries, ids, schemas, options),
-    do: fit_batch(entries, ids, schemas, options, nil, nil, 0, 0, <<0::16>>, %{}, %{}, [])
+    do: fit_batch(entries, ids, schemas, options, nil, nil, 0, 0, <<0::16>>, %{}, %{})
 
   # Single-pass caller-side normalization, schema fitting, and WAL payload binary encoding for
   # entries matching an already-known schema. Falls back seamlessly on any new column/measurement
@@ -77,10 +74,9 @@ defmodule TempoDB.Fit do
          bytes,
          payload,
          versions,
-         min_ts,
-         rows
+         min_ts
        ) do
-    {:fitted, count, bytes, versions, payload, min_ts, Enum.reverse(rows)}
+    {:fitted, count, bytes, versions, payload, min_ts}
   end
 
   defp fit_batch(
@@ -94,8 +90,7 @@ defmodule TempoDB.Fit do
          bytes,
          payload,
          versions,
-         min_ts,
-         rows
+         min_ts
        ) do
     if count >= opts.max_batch_points do
       {:fallback, now}
@@ -103,7 +98,7 @@ defmodule TempoDB.Fit do
       case resolve_schema(entry, last, ids, schemas) do
         {:ok, schema} ->
           case fit_entry(entry, schema, now, opts, payload) do
-            {:ok, time, tags_t, fields_t, row_bytes, payload, now} ->
+            {:ok, time, row_bytes, payload, now} ->
               id = schema.id
 
               versions =
@@ -128,8 +123,7 @@ defmodule TempoDB.Fit do
                 bytes + row_bytes,
                 payload,
                 versions,
-                min_ts,
-                [{id, time, tags_t, fields_t} | rows]
+                min_ts
               )
 
             {:fallback, now} ->
@@ -142,7 +136,7 @@ defmodule TempoDB.Fit do
     end
   end
 
-  defp fit_batch(_, _, _, _, now, _, _, _, _, _, _, _), do: {:fallback, now}
+  defp fit_batch(_, _, _, _, now, _, _, _, _, _, _), do: {:fallback, now}
 
   defp resolve_schema({m, _, _}, %Schema{measurement: m} = s, _, _), do: {:ok, s}
   defp resolve_schema({m, _}, %Schema{measurement: m} = s, _, _), do: {:ok, s}
@@ -186,12 +180,12 @@ defmodule TempoDB.Fit do
           payload =
             <<payload::binary, id::32, time::signed-64, t_len::32, tv::binary, 1, fv::float-64>>
 
-          {:ok, time, {tv}, {fv}, Point.overhead(2) + t_len, payload, now}
+          {:ok, time, Point.overhead(2) + t_len, payload, now}
 
         is_nil(fv) ->
           t_len = byte_size(tv)
           payload = <<payload::binary, id::32, time::signed-64, t_len::32, tv::binary, 0>>
-          {:ok, time, {tv}, {nil}, Point.overhead(2) + t_len, payload, now}
+          {:ok, time, Point.overhead(2) + t_len, payload, now}
 
         true ->
           {:fallback, now}
@@ -216,18 +210,17 @@ defmodule TempoDB.Fit do
            is_map(fields_map) and not is_struct(fields_map) and map_size(fields_map) == f_count,
          {:ok, tags_map, time, now} <- fast_opts(opts, now, limits),
          true <- is_map(tags_map) and not is_struct(tags_map) and map_size(tags_map) == t_count,
-         {:ok, tags_t, payload, str_bytes} <-
+         {:ok, payload, str_bytes} <-
            fit_known_tags(
              s_tags,
              tags_map,
              limits,
              <<payload::binary, id::32, time::signed-64>>,
-             [],
              0
            ),
-         {:ok, fields_t, payload, str_bytes} <-
-           fit_known_fields(s_fields, fields_map, limits, payload, [], str_bytes) do
-      {:ok, time, tags_t, fields_t, Point.overhead(t_count + f_count) + str_bytes, payload, now}
+         {:ok, payload, str_bytes} <-
+           fit_known_fields(s_fields, fields_map, limits, payload, str_bytes) do
+      {:ok, time, Point.overhead(t_count + f_count) + str_bytes, payload, now}
     else
       _ -> {:fallback, now}
     end
@@ -259,10 +252,10 @@ defmodule TempoDB.Fit do
 
   defp valid_time?(t), do: t >= @first_time and t <= @last_time
 
-  defp fit_known_tags([], _map, _limits, payload, acc, bytes),
-    do: {:ok, acc |> Enum.reverse() |> List.to_tuple(), payload, bytes}
+  defp fit_known_tags([], _map, _limits, payload, bytes),
+    do: {:ok, payload, bytes}
 
-  defp fit_known_tags([k | ks], map, limits, payload, acc, bytes) do
+  defp fit_known_tags([k | ks], map, limits, payload, bytes) do
     case map do
       %{^k => v} when is_binary(v) ->
         len = byte_size(v)
@@ -273,7 +266,6 @@ defmodule TempoDB.Fit do
             map,
             limits,
             <<payload::binary, len::32, v::binary>>,
-            [v | acc],
             bytes + len
           )
         else
@@ -285,25 +277,25 @@ defmodule TempoDB.Fit do
     end
   end
 
-  defp fit_known_fields([], _map, _limits, payload, acc, bytes),
-    do: {:ok, acc |> Enum.reverse() |> List.to_tuple(), payload, bytes}
+  defp fit_known_fields([], _map, _limits, payload, bytes),
+    do: {:ok, payload, bytes}
 
-  defp fit_known_fields([{k, type} | fs], map, limits, payload, acc, bytes) do
+  defp fit_known_fields([{k, type} | fs], map, limits, payload, bytes) do
     case map do
       %{^k => nil} ->
-        fit_known_fields(fs, map, limits, <<payload::binary, 0>>, [nil | acc], bytes)
+        fit_known_fields(fs, map, limits, <<payload::binary, 0>>, bytes)
 
       %{^k => v} when type == :float64 and is_float(v) ->
-        fit_known_fields(fs, map, limits, <<payload::binary, 1, v::float-64>>, [v | acc], bytes)
+        fit_known_fields(fs, map, limits, <<payload::binary, 1, v::float-64>>, bytes)
 
       %{^k => v} when type == :int64 and is_integer(v) and v >= @min_i64 and v <= @max_i64 ->
-        fit_known_fields(fs, map, limits, <<payload::binary, 1, v::signed-64>>, [v | acc], bytes)
+        fit_known_fields(fs, map, limits, <<payload::binary, 1, v::signed-64>>, bytes)
 
       %{^k => true} when type == :boolean ->
-        fit_known_fields(fs, map, limits, <<payload::binary, 1, 1>>, [true | acc], bytes)
+        fit_known_fields(fs, map, limits, <<payload::binary, 1, 1>>, bytes)
 
       %{^k => false} when type == :boolean ->
-        fit_known_fields(fs, map, limits, <<payload::binary, 1, 0>>, [false | acc], bytes)
+        fit_known_fields(fs, map, limits, <<payload::binary, 1, 0>>, bytes)
 
       %{^k => v} when type == :string and is_binary(v) ->
         len = byte_size(v)
@@ -314,7 +306,6 @@ defmodule TempoDB.Fit do
             map,
             limits,
             <<payload::binary, 1, len::32, v::binary>>,
-            [v | acc],
             bytes + len
           )
         else

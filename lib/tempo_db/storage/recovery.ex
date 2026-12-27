@@ -3,7 +3,7 @@ defmodule TempoDB.Storage.Recovery do
   # Creates a database, or brings one back to its last acknowledged write. The caller holds the
   # lock. Only the steps that docs/storage-format.md names change anything on disk.
 
-  alias TempoDB.{Buffer, Options, Pack, Schema, Segment}
+  alias TempoDB.{Buffer, Options, Pack, Segment}
   alias TempoDB.Storage.{Checkpoint, Disk, Layout, Manifest, WAL}
   alias TempoDB.Storage.Vortex, as: Adapter
 
@@ -89,7 +89,7 @@ defmodule TempoDB.Storage.Recovery do
 
     with {:error, _} <- result do
       # Replay may have replaced it.
-      if :ets.info(buffer.table) != :undefined, do: Buffer.delete(buffer)
+      Buffer.delete(buffer)
       result
     end
   end
@@ -292,19 +292,26 @@ defmodule TempoDB.Storage.Recovery do
 
   defp replay_frame(disk, root, options, frame, state) do
     with {:ok, state} <- make_room(disk, root, options, frame.rows, state),
-         {:ok, {new, rows}} <- WAL.decode(frame, state.schemas) do
-      bytes = Enum.reduce(rows, 0, fn {_, row}, sum -> sum + Schema.row_bytes(row) end)
-
+         {:ok, {new, schemas, rows}} <- WAL.decode_schemas(frame, state.schemas),
+         {:ok, buffer} <- insert(state.buffer, frame, rows, new, schemas) do
       {:ok,
        %{
          state
-         | schemas: Map.merge(state.schemas, Map.new(new, &{&1.id, &1})),
+         | schemas: schemas,
            versions: Map.merge(state.versions, Map.new(new, &{{&1.id, &1.version}, &1})),
-           buffer: Buffer.insert(state.buffer, rows, bytes),
+           buffer: buffer,
            batches: state.batches + 1,
            points: state.points + frame.rows
        }}
     end
+  end
+
+  defp insert(buffer, frame, rows, new, schemas) do
+    # The buffer remembers those that it got before.
+    schemas = if buffer.rows == 0, do: schemas, else: Map.new(new, &{&1.id, &1})
+
+    with {:error, reason} <- Buffer.insert(buffer, rows, frame.rows, frame.first_seq, schemas),
+         do: WAL.bad_payload(frame, reason)
   end
 
   # The log can hold more than the buffer may, for example after the limits were lowered. What has
@@ -312,7 +319,7 @@ defmodule TempoDB.Storage.Recovery do
   defp make_room(disk, root, options, rows, %{buffer: buffer} = state) do
     if buffer.rows > 0 and
          (buffer.rows + rows > options.max_buffer_rows or
-            buffer.bytes >= options.max_buffer_bytes) do
+            Buffer.memory(buffer) >= options.max_buffer_bytes) do
       job = Layout.new_id()
       id = state.manifest.database_id
       retention = &Options.retention(options, &1)

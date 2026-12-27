@@ -74,7 +74,8 @@ log is kept. The test is "a flush right after recovery keeps the empty log that 
 - **Repairs only copy.** There is no repair in place.
 - **Waiting writes are taken from the mailbox** by the pattern that `GenServer.call` sends, for which
   OTP has no function. If that ever changed, writes would sync one by one, and `group_test` would fail.
-- **The buffer estimate is conservative**: it is above what ETS uses, see `buffer_test.exs`.
+- **The buffer estimate is conservative**: with what buckets and columns take, it is above what the native library uses, see
+  `buffer_test.exs`. A batch is counted for the latter only once it is stored, so one group of writes can go beyond the limit.
 - **The number of series is not limited**, because nothing is kept per series.
 
 ## Not verified

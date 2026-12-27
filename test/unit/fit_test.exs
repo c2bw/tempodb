@@ -4,9 +4,7 @@ defmodule TempoDB.FitTest do
   use ExUnitProperties
 
   alias TempoDB.{Fit, Native, Options, Schema}
-
-  # Without the library there is nothing to compare.
-  if System.get_env("TEMPO_DB_NATIVE") == "false", do: @moduletag(:skip)
+  alias TempoDB.Storage.Codec
 
   @i64 0x7FFFFFFFFFFFFFFF
   @last DateTime.to_unix(~U[9999-12-31 23:59:59.999999Z], :microsecond)
@@ -73,6 +71,12 @@ defmodule TempoDB.FitTest do
   # `==` would take 1 for 1.0, and 0.0 for -0.0.
   defp bytes(term), do: :erlang.term_to_binary(term, [:deterministic])
 
+  # `{id, time, tags, fields}` of each point in a payload.
+  defp rows(<<0::16, payload::binary>>, count) do
+    for {id, {{time, _}, tags, fields}} <- Codec.take_rows(payload, 1, count, @schemas),
+        do: {id, time, tags, fields}
+  end
+
   defp cpu(tags, fields, time \\ 5), do: {"cpu", fields, [tags: tags, timestamp: time]}
 
   test "the library is there" do
@@ -83,10 +87,10 @@ defmodule TempoDB.FitTest do
     test "of one series, with equal, late and extreme times" do
       times = [5, 5, -7, @first, @last, 0]
       entries = for t <- times, do: cpu(%{"host" => "a"}, %{"v" => t / 7}, t)
-      assert {:fitted, 6, bytes, %{1 => 1}, payload, %{1 => @first}, rows} = fit(entries)
+      assert {:fitted, 6, bytes, %{1 => 1}, payload, %{1 => @first}} = fit(entries)
       assert bytes == 6 * (240 + 48 + 1)
       assert byte_size(payload) == 2 + 6 * (4 + 8 + 4 + 1 + 9)
-      assert Enum.map(rows, &elem(&1, 1)) == times
+      assert Enum.map(rows(payload, 6), &elem(&1, 1)) == times
     end
 
     test "with values at the limits of their types" do
@@ -99,8 +103,9 @@ defmodule TempoDB.FitTest do
         fields = %{"s" => s, "i" => i, "b" => b, "f" => f}
         opts = [timestamp: 1, tags: %{"a" => "", "z" => "ü"}]
 
-        assert {:fitted, 1, _, %{7 => 3}, _, _, [{7, 1, {"ü", ""}, {^s, ^i, ^b, _}}]} =
-                 fit([{"wide é", fields, opts}])
+        assert {:fitted, 1, _, %{7 => 3}, payload, _} = fit([{"wide é", fields, opts}])
+        assert [{7, 1, {"ü", ""}, {^s, ^i, ^b, found}}] = rows(payload, 1)
+        assert bytes(found) == bytes(f)
       end
     end
 
@@ -111,14 +116,14 @@ defmodule TempoDB.FitTest do
       entries =
         entries ++ [{"bare", bare, [tags: %{}]}, {"cpu", %{"v" => 1.0}, tags: %{"host" => "h"}}]
 
-      assert {:fitted, 5, _, _, _, %{0xFFFFFFFF => 3, 1 => 1_000}, _} = fit(entries)
+      assert {:fitted, 5, _, _, _, %{0xFFFFFFFF => 3, 1 => 1_000}} = fit(entries)
     end
 
     test "with strings that are parts of others" do
       <<_::binary-3, part::binary-5, _::binary>> = String.duplicate("abcdefgh", 100)
 
-      assert {:fitted, 1, _, _, _, _, [{_, _, {^part}, _}]} =
-               fit([cpu(%{"host" => part}, %{"v" => nil})])
+      assert {:fitted, 1, _, _, payload, _} = fit([cpu(%{"host" => part}, %{"v" => nil})])
+      assert [{_, _, {^part}, _}] = rows(payload, 1)
     end
   end
 
@@ -190,7 +195,7 @@ defmodule TempoDB.FitTest do
     test "batches and strings beyond the limits" do
       options = options(max_batch_points: 3, max_string_bytes: 4)
       entry = cpu(%{"host" => "1234"}, %{"v" => 1.0})
-      assert {:fitted, 3, _, _, _, _, _} = fit([entry, entry, entry], options)
+      assert {:fitted, 3, _, _, _, _} = fit([entry, entry, entry], options)
       assert {:fallback, nil} = fit([entry, entry, entry, entry], options)
       assert {:fallback, nil} = fit([cpu(%{"host" => "12345"}, %{"v" => 1.0})], options)
     end

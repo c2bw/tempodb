@@ -24,9 +24,14 @@ then started again and recovers. One from `open/2` stays closed.
 
 ## Memory and pressure
 
-Buffers are ETS tables ordered by measurement, time and sequence. Rows are only added, so a table
-together with a sequence number is a view that does not change. A flush seals the table and starts
-another. The old one goes when its last reader has.
+Buffers are columns in a native library, `native/tempo_db_nif`, by measurement and bucket of five minutes. Rows are
+only added, so a buffer together with a sequence number is a view that does not change. A flush seals the buffer and
+starts another. The old one goes when its last reader has, or when the instance takes the snapshot of that reader back.
+The [design](https://github.com/c2bw/tempodb/blob/main/docs/design-native-buffer.md) has the reasons and measurements.
+
+The memory of a buffer is estimated by its points. That is above what they take, unless there are only a few in each
+bucket: then the columns themselves need more than what is in them. So the buffer counts those too, and
+`:max_buffer_bytes` is for both together. A flush also begins when both reach half of it, or `:flush_bytes` if that is more.
 
 A call takes a slot before it sends its message. Without a free slot, or without room for the
 points in memory, the answer is `:busy` at once. Mailboxes therefore stay short when the disk is
@@ -72,10 +77,9 @@ there is none. Files never change, so this stays right until a merge or expiry r
 dropped. Points in memory and in newer files are always looked at first. There are at most 4,096 of these rows of up to
 1 KiB. The next question after a flush reads the new file once.
 
-**Points in memory** have a bucket of time in their key, 18 minutes long. A read goes from row to row at first. After 32
-rows in the same bucket it lets ETS search the rest for the wanted time and tags, if a good part of the bucket is in the
-range. That takes the lock of the table once for many rows, and copies only those that count. For rows far apart, and
-short ranges among many rows, it keeps going from row to row, which is faster there.
+**Points in memory** are found by their bucket, and in it by their time. Late points are at the end of their bucket. The
+first reader after them works out the order of its rows, which stays until more points come to it. A reader has the lock
+of a bucket for at most 50,000 rows at a time, so that writes do not wait for long.
 
 **Columns** for `TempoDB.columns/3` come from Vortex as they are, for each file that shares its times with no other file
 or buffer. Only where times overlap are rows merged and turned into columns.
@@ -114,11 +118,7 @@ and never more than `:max_open_segments`. We first split every query fully. With
 up to 21% slower than no splitting at all, because all threads were busy anyway.
 
 Points in memory are added up in one pass, in order of time, while the files are read. Their sums
-still come first when the results are added. The table has one lock, and splitting the pass over
-several processes made it slower. A pass takes 1,000 rows at a time if the range starts before the
-first point in memory, as most live charts do. Otherwise it reads them as described under
-[small reads](#small-reads). With one reader that takes up to 1.8 times as long as going from row to row,
-and with four about a third of the time.
+still come first when the results are added. A pass takes 1,000 rows at a time.
 
 Sums of points in memory are kept for each bucket of five minutes, until a point comes to it. That is for windows of
 whole buckets, and for those of a minute or more that divide a bucket.

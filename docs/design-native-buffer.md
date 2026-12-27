@@ -117,7 +117,8 @@ prototype was 8 ms, and 51 ms with ETS.
 
 A resource lives as long as anyone refers to it, but `:max_read_time` promises that a slow reader cannot keep memory.
 So `Buffer.delete/1` empties it. Whoever reads after that gets the error that a deleted ETS table gives now, which
-becomes `:snapshot_expired` or `:closed` as before.
+becomes `:snapshot_expired` or `:closed` as before. The library also watches the process that made a buffer, and empties
+it when that process ends, as ETS does. So a killed instance leaves nothing behind.
 
 ### Recovery
 
@@ -132,7 +133,10 @@ at other times after an update. The columns take less than that, also for string
 
 That is not so for sparse points. A bucket and its columns take some memory whatever is in them: with one point of 50
 fields in each bucket, step 1 measured 8 KB for a point, and the estimate is 1.5 KB. So the buffer also counts what
-its buckets and different tag values take, and `:max_buffer_bytes` limits both together. For points that share buckets this adds next to nothing.
+its buckets and different tag values take, and `:max_buffer_bytes` limits both together. For points that share buckets
+this adds next to nothing. A flush also begins when both reach half of that limit, or `:flush_bytes` if that is more.
+Otherwise sparse points would reach the limit, and writes be refused, before a flush begins. What a batch adds is known
+only once it is stored, so one group of writes can go beyond the limit.
 
 ### Safety
 

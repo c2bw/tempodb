@@ -44,16 +44,24 @@ defmodule TempoDB.Storage.WAL do
   its measurement has after the batch.
   """
   def frame(first_seq, schemas, rows) do
+    {payload, _} = payload(schemas, rows)
+    seal_payload(first_seq, length(rows), payload)
+  end
+
+  @doc "The payload of such a batch, and at which byte its rows begin."
+  def payload(schemas, rows) do
     new = Map.new(schemas, &{&1.id, &1})
     rows = if new == %{}, do: rows, else: Enum.map(rows, &complete(&1, new))
 
     head = IO.iodata_to_binary([<<length(schemas)::16>>, Enum.map(schemas, &Codec.schema/1)])
     payload = Enum.reduce(rows, head, fn {id, row}, done -> Codec.row(done, id, row) end)
-    seal(first_seq, length(rows), payload)
+    {payload, byte_size(head)}
   end
 
-  @doc "Seals a caller-encoded payload binary (with 0 new schemas) into a WAL frame."
+  @doc "Seals a payload into a frame, which is `overhead/0` bytes longer."
   def seal_payload(first_seq, rows, payload), do: seal(first_seq, rows, payload)
+
+  def overhead, do: @frame_header + 4
 
   @doc "The bytes of a frame that `fold/5` read."
   def again(frame), do: seal(frame.first_seq, frame.rows, frame.payload)
@@ -194,6 +202,18 @@ defmodule TempoDB.Storage.WAL do
 
   @doc "Decodes a frame, given the schemas by ID so far. Returns the new schemas and the rows."
   def decode(frame, schemas) do
+    with {:ok, {new, all, rows}} <- decode_schemas(frame, schemas),
+         {:ok, rows} <-
+           Codec.run(fn -> Codec.take_rows(rows, frame.first_seq, frame.rows, all) end) do
+      {:ok, {new, rows}}
+    else
+      {:error, reason} when is_atom(reason) -> bad_payload(frame, reason)
+      error -> error
+    end
+  end
+
+  @doc "Decodes only the schemas of a frame. Returns the new ones, all by ID, and the bytes of the rows."
+  def decode_schemas(frame, schemas) do
     Codec.run(fn ->
       <<count::16, rest::binary>> =
         if byte_size(frame.payload) >= 2, do: frame.payload, else: Codec.malformed(:size)
@@ -211,13 +231,16 @@ defmodule TempoDB.Storage.WAL do
 
       if !valid?, do: Codec.malformed(:schema)
 
-      {new, Codec.take_rows(rest, frame.first_seq, frame.rows, all)}
+      {new, all, rest}
     end)
     |> case do
       {:ok, decoded} -> {:ok, decoded}
-      {:error, reason} -> corrupt(frame.path, frame.at, {:payload, reason})
+      {:error, reason} -> bad_payload(frame, reason)
     end
   end
+
+  @doc "The error for a frame whose payload is not one."
+  def bad_payload(frame, reason), do: corrupt(frame.path, frame.at, {:payload, reason})
 
   def corrupt(path, offset, reason),
     do: {:error, {:corrupt_wal, %{file: Path.basename(path), offset: offset, reason: reason}}}

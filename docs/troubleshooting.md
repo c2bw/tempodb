@@ -12,7 +12,7 @@ anything.
 | --- | --- |
 | `:already_open` | Another VM, or another instance in this one, has the directory. `fuser <dir>/LOCK` names the process. The file `LOCK` itself means nothing, do not delete it. During a restart the old VM may need longer to end than `:lock_timeout`. |
 | `{:lock_unavailable, _}` | `flock` or `sh` is missing, or the directory cannot be written. On Alpine install `util-linux`. |
-| `{:native_unavailable, _}` | The library of Vortex did not load. Check that the platform is supported and that the build machine and the target have the same system. With `library: :downsampler`, only queries with `:downsample` are affected, and [its guide](https://hexdocs.pm/downsampler/native_backend.html) says more. Otherwise see the [Vortex documentation](https://hexdocs.pm/vortex). |
+| `{:native_unavailable, _}` | The library of Vortex did not load. Check that the platform is supported and that the build machine and the target have the same system. With `library: :downsampler`, only queries with `:downsample` are affected, and [its guide](https://hexdocs.pm/downsampler/native_backend.html) says more. With `library: :tempo_db` it is that of TempoDB itself, and no database opens. Otherwise see the [Vortex documentation](https://hexdocs.pm/vortex). |
 | `{:unsupported_filesystem, _}` | The directory is on a file system without known guarantees, such as NFS. Use a local disk. |
 | `{:is_backup, _}` | Restore it to another directory with `TempoDB.restore/2`. |
 | `{:unsupported_version, _}` | Another version of TempoDB wrote it. Use that one. Nothing was changed. |

@@ -29,10 +29,11 @@ Not a goal: small writes. They wait for `fsync`, which no code of ours makes fas
 ## Design
 
 - **One crate**, `native/tempo_db_nif`, behind `TempoDB.Native`. It has no `unsafe` code.
-- **The Elixir code stays**, until the native buffer needs the library anyway. It takes over if the library does not load, if `config :tempo_db, native: false` is set,
-  for small batches, and for every batch with something unusual in it: new columns, names as atoms, a `DateTime`,
-  wrong types. So only Elixir makes errors, and only Rust's answers for good batches must equal those of Elixir.
-- **A library that does not load is no error.** The module loads without it, and the application logs one warning.
+- **The Elixir code for a batch stays**, for small batches, and for every batch with something unusual in it: new columns,
+  names as atoms, a `DateTime`, wrong types. So only Elixir makes errors, and only Rust's answers for good batches must
+  equal those of Elixir.
+- **Without the library no database opens**, since [points in memory](design-native-buffer.md) are in it. The module
+  itself loads, and the application logs a warning.
 - **Schedulers.** The function runs on dirty CPU schedulers, as a batch can take milliseconds.
 - **The clock** can be a function of the user. Rust does not call it, but asks Elixir for the time.
 - **Limits** come from Elixir with each call, so that no number is in two places.

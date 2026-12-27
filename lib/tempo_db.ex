@@ -217,8 +217,8 @@ defmodule TempoDB do
         {:ok, 0, _, _} ->
           :ok
 
-        {:fitted, count, bytes, versions, payload, min_ts, rows} ->
-          req = {:write_fitted, versions, count, bytes, payload, min_ts, rows}
+        {:fitted, count, bytes, versions, payload, min_ts} ->
+          req = {:write_fitted, versions, count, bytes, payload, min_ts}
           result = Client.call(context, req, bytes, timeout)
           wrote(context, started, count, bytes, result)
 
@@ -246,7 +246,7 @@ defmodule TempoDB do
 
       true ->
         case fit_columns_fast(measurement, timestamps, tags, fields, context) do
-          {:fitted, _, _, _, _, _, _} = fitted ->
+          {:fitted, _, _, _, _, _} = fitted ->
             fitted
 
           :fallback ->
@@ -282,8 +282,7 @@ defmodule TempoDB do
               0,
               0,
               <<0::16>>,
-              nil,
-              []
+              nil
             )
           else
             _ -> :fallback
@@ -337,8 +336,7 @@ defmodule TempoDB do
          0,
          0,
          payload,
-         nil,
-         []
+         nil
        ) do
     pack_1t1f(
       id,
@@ -352,8 +350,7 @@ defmodule TempoDB do
       0,
       0,
       payload,
-      nil,
-      []
+      nil
     )
   end
 
@@ -366,11 +363,10 @@ defmodule TempoDB do
          count,
          bytes,
          payload,
-         min_ts,
-         rows
+         min_ts
        ) do
     if Enum.all?(tag_cols, &(&1 == [])) and Enum.all?(field_cols, fn {_, l} -> l == [] end) do
-      {:fitted, count, bytes, %{id => ver}, payload, %{id => min_ts}, Enum.reverse(rows)}
+      {:fitted, count, bytes, %{id => ver}, payload, %{id => min_ts}}
     else
       :fallback
     end
@@ -385,26 +381,24 @@ defmodule TempoDB do
          count,
          bytes,
          payload,
-         min_ts,
-         rows
+         min_ts
        )
        when is_integer(t) and t >= @first_time and t <= @last_time do
     if count >= limits.max_batch_points do
       :fallback
     else
-      with {:ok, tags_t, next_tags, payload, str_bytes} <-
+      with {:ok, next_tags, payload, str_bytes} <-
              take_col_tags(
                tag_cols,
                limits.max_string_bytes,
                <<payload::binary, id::32, t::signed-64>>,
                [],
-               [],
                0
              ),
-           {:ok, fields_t, next_fields, payload, str_bytes} <-
-             take_col_fields(field_cols, limits.max_string_bytes, payload, [], [], str_bytes) do
+           {:ok, next_fields, payload, str_bytes} <-
+             take_col_fields(field_cols, limits.max_string_bytes, payload, [], str_bytes) do
         min_ts = if min_ts == nil or t < min_ts, do: t, else: min_ts
-        row_bytes = Point.overhead(tuple_size(tags_t) + tuple_size(fields_t)) + str_bytes
+        row_bytes = Point.overhead(length(tag_cols) + length(field_cols)) + str_bytes
 
         pack_columns_loop(
           schema,
@@ -415,8 +409,7 @@ defmodule TempoDB do
           count + 1,
           bytes + row_bytes,
           payload,
-          min_ts,
-          [{id, t, tags_t, fields_t} | rows]
+          min_ts
         )
       else
         _ -> :fallback
@@ -424,10 +417,10 @@ defmodule TempoDB do
     end
   end
 
-  defp pack_columns_loop(_, _, _, _, _, _, _, _, _, _), do: :fallback
+  defp pack_columns_loop(_, _, _, _, _, _, _, _, _), do: :fallback
 
-  defp pack_1t1f(id, ver, [], [], [], _max_p, _max_s, _oh, count, bytes, payload, min_ts, rows) do
-    {:fitted, count, bytes, %{id => ver}, payload, %{id => min_ts}, Enum.reverse(rows)}
+  defp pack_1t1f(id, ver, [], [], [], _max_p, _max_s, _oh, count, bytes, payload, min_ts) do
+    {:fitted, count, bytes, %{id => ver}, payload, %{id => min_ts}}
   end
 
   defp pack_1t1f(
@@ -442,8 +435,7 @@ defmodule TempoDB do
          count,
          bytes,
          payload,
-         min_ts,
-         rows
+         min_ts
        )
        when count < max_p and is_integer(t) and t >= @first_time and t <= @last_time and
               is_binary(tv) do
@@ -469,8 +461,7 @@ defmodule TempoDB do
             count + 1,
             bytes + oh + t_len,
             payload,
-            min_ts,
-            [{id, t, {tv}, {fv}} | rows]
+            min_ts
           )
 
         is_nil(fv) ->
@@ -488,8 +479,7 @@ defmodule TempoDB do
             count + 1,
             bytes + oh + t_len,
             payload,
-            min_ts,
-            [{id, t, {tv}, {nil}} | rows]
+            min_ts
           )
 
         true ->
@@ -500,12 +490,12 @@ defmodule TempoDB do
     end
   end
 
-  defp pack_1t1f(_, _, _, _, _, _, _, _, _, _, _, _, _), do: :fallback
+  defp pack_1t1f(_, _, _, _, _, _, _, _, _, _, _, _), do: :fallback
 
-  defp take_col_tags([], _max_s, payload, vals, rest_cols, bytes),
-    do: {:ok, vals |> Enum.reverse() |> List.to_tuple(), Enum.reverse(rest_cols), payload, bytes}
+  defp take_col_tags([], _max_s, payload, rest_cols, bytes),
+    do: {:ok, Enum.reverse(rest_cols), payload, bytes}
 
-  defp take_col_tags([[v | rest] | cols], max_s, payload, vals, rest_cols, bytes)
+  defp take_col_tags([[v | rest] | cols], max_s, payload, rest_cols, bytes)
        when is_binary(v) do
     len = byte_size(v)
 
@@ -514,7 +504,6 @@ defmodule TempoDB do
         cols,
         max_s,
         <<payload::binary, len::32, v::binary>>,
-        [v | vals],
         [rest | rest_cols],
         bytes + len
       )
@@ -523,19 +512,18 @@ defmodule TempoDB do
     end
   end
 
-  defp take_col_tags(_, _, _, _, _, _), do: :fallback
+  defp take_col_tags(_, _, _, _, _), do: :fallback
 
-  defp take_col_fields([], _max_s, payload, vals, rest_cols, bytes),
-    do: {:ok, vals |> Enum.reverse() |> List.to_tuple(), Enum.reverse(rest_cols), payload, bytes}
+  defp take_col_fields([], _max_s, payload, rest_cols, bytes),
+    do: {:ok, Enum.reverse(rest_cols), payload, bytes}
 
-  defp take_col_fields([{type, [v | rest]} | cols], max_s, payload, vals, rest_cols, bytes) do
+  defp take_col_fields([{type, [v | rest]} | cols], max_s, payload, rest_cols, bytes) do
     case {type, v} do
       {_, nil} ->
         take_col_fields(
           cols,
           max_s,
           <<payload::binary, 0>>,
-          [nil | vals],
           [{type, rest} | rest_cols],
           bytes
         )
@@ -545,7 +533,6 @@ defmodule TempoDB do
           cols,
           max_s,
           <<payload::binary, 1, f::float-64>>,
-          [f | vals],
           [{type, rest} | rest_cols],
           bytes
         )
@@ -555,7 +542,6 @@ defmodule TempoDB do
           cols,
           max_s,
           <<payload::binary, 1, i::signed-64>>,
-          [i | vals],
           [{type, rest} | rest_cols],
           bytes
         )
@@ -565,7 +551,6 @@ defmodule TempoDB do
           cols,
           max_s,
           <<payload::binary, 1, 1>>,
-          [true | vals],
           [{type, rest} | rest_cols],
           bytes
         )
@@ -575,7 +560,6 @@ defmodule TempoDB do
           cols,
           max_s,
           <<payload::binary, 1, 0>>,
-          [false | vals],
           [{type, rest} | rest_cols],
           bytes
         )
@@ -588,7 +572,6 @@ defmodule TempoDB do
             cols,
             max_s,
             <<payload::binary, 1, len::32, s::binary>>,
-            [s | vals],
             [{type, rest} | rest_cols],
             bytes + len
           )
@@ -601,7 +584,7 @@ defmodule TempoDB do
     end
   end
 
-  defp take_col_fields(_, _, _, _, _, _), do: :fallback
+  defp take_col_fields(_, _, _, _, _), do: :fallback
 
   defp columns_to_entries(measurement, timestamps, tags_map, fields_map, options) do
     n = length(timestamps)
@@ -665,8 +648,8 @@ defmodule TempoDB do
         {:ok, 0, _, _} ->
           :ok
 
-        {:fitted, count, bytes, versions, payload, min_ts, rows} ->
-          req = {:write_fitted, versions, count, bytes, payload, min_ts, rows}
+        {:fitted, count, bytes, versions, payload, min_ts} ->
+          req = {:write_fitted, versions, count, bytes, payload, min_ts}
           result = Client.call(context, req, bytes, timeout)
           wrote(context, started, count, bytes, result)
 
@@ -686,7 +669,7 @@ defmodule TempoDB do
     case :ets.lookup(epoch_table, :current) do
       [{:current, %{ids: ids, schemas: schemas}}] when map_size(ids) > 0 ->
         case Fit.batch(entries, ids, schemas, options) do
-          {:fitted, _, _, _, _, _, _} = fitted ->
+          {:fitted, _, _, _, _, _} = fitted ->
             fitted
 
           {:fallback, now} ->

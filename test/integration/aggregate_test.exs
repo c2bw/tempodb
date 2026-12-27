@@ -77,9 +77,9 @@ defmodule TempoDB.AggregateTest do
       write(db, gauge(0, 700))
       options = [aggregate: [:mean, :max], interval: {:minutes, 1}, group_by: [:host]]
       query = fn -> TempoDB.query(db, "m", options) end
-      {first, count} = calls({Buffer, :fold_bucket, 9}, query)
+      {first, count} = calls({Buffer, :fold, 8}, query)
       assert count > 0
-      assert {^first, 0} = calls({Buffer, :fold_bucket, 9}, query)
+      assert {^first, 0} = calls({Buffer, :fold, 8}, query)
       :ok = TempoDB.close(db)
     end
   end

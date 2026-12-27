@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use rustler::types::tuple::{get_tuple, make_tuple};
+use rustler::types::tuple::get_tuple;
 use rustler::{Atom, Binary, Encoder, Env, Error, NewBinary, Term, TermType};
 
 use crate::atoms;
@@ -135,15 +135,14 @@ fn fit<'a>(
 
     // A frame starts with the number of new schemas.
     let mut payload: Vec<u8> = vec![0, 0];
-    let mut rows: Vec<Term> = Vec::new();
-    let mut values: Vec<Term> = Vec::new();
+    let mut count = 0;
     let mut bytes = 0;
 
     while !entries.is_empty_list() {
         let (entry, rest) = entries.list_get_cell()?;
         entries = rest;
 
-        if rows.len() >= max_points {
+        if count >= max_points {
             return Err(Stop::Fallback);
         }
 
@@ -191,23 +190,19 @@ fn fit<'a>(
         payload.extend_from_slice(&micros.to_be_bytes());
         bytes += point_bytes + column_bytes * (schema.tags.len() + schema.fields.len());
 
-        values.clear();
         for name in &schema.tags {
-            let value = tags.map_get(*name)?;
-            bytes += text(&mut payload, value, max_string)?;
-            values.push(value);
+            bytes += text(&mut payload, tags.map_get(*name)?, max_string)?;
         }
-        let tags = make_tuple(env, &values);
-
-        values.clear();
         for (name, kind) in &schema.fields {
-            let value = fields.map_get(*name)?;
-            bytes += field(&mut payload, value, *kind, max_string, &common)?;
-            values.push(value);
+            bytes += field(
+                &mut payload,
+                fields.map_get(*name)?,
+                *kind,
+                max_string,
+                &common,
+            )?;
         }
-        let fields = make_tuple(env, &values);
-
-        rows.push(make_tuple(env, &[schema.id, time, tags, fields]));
+        count += 1;
     }
 
     let ids: Vec<Term> = known.iter().map(|schema| schema.id).collect();
@@ -218,12 +213,11 @@ fn fit<'a>(
 
     Ok((
         atoms::fitted(),
-        rows.len(),
+        count,
         bytes,
         Term::map_from_term_arrays(env, &ids, &versions)?,
         Term::from(binary),
         Term::map_from_arrays(env, &ids, &firsts)?,
-        rows,
     )
         .encode(env))
 }

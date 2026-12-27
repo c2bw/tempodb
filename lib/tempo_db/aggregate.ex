@@ -666,8 +666,7 @@ defmodule TempoDB.Aggregate do
   end
 
   # Adds the points in memory to parts. If each window has whole buckets of 5 minutes, or each bucket whole windows
-  # of a minute or more, quiescent 5-minute buckets and frozen buffers are memoized per bucket in the buffer's ETS cache,
-  # avoiding re-scanning 25k-100k unchanged ETS rows on every live chart query.
+  # of a minute or more, the sums of a whole bucket are kept in the cache of its buffer, for charts that ask again.
   defp add_memory(snapshot, filter, plan, view, stats, max, parts) do
     interval = plan.interval
     columns = Enum.map(view.fields, &elem(&1, 1))
@@ -680,60 +679,42 @@ defmodule TempoDB.Aggregate do
     memoize? =
       wide? or (interval != nil and interval >= @minute and rem(bucket_us, interval) == 0)
 
-    # It takes a bucket as a part of one window.
-    fast? =
-      wide? and stats == [:count, :sum] and length(columns) == 1 and
-        length(view.tags) <= 1
-
     if memoize? do
       id = snapshot.schema.id
       cache_key = {interval, filter.tags, view.tags, columns, stats}
 
       Enum.reduce(snapshot.tables, parts, fn {table, last_seq}, parts ->
         cache = Map.get(caches, table)
-        buckets = Buffer.buckets_in(table, id, filter.from, filter.to)
 
-        Enum.reduce(buckets, parts, fn b, parts ->
-          b_start = b * bucket_us
-          b_end = b_start + bucket_us
-          full? = filter.from <= b_start and filter.to >= b_end
+        table
+        |> Buffer.buckets(id, filter.from, filter.to)
+        |> Enum.reduce(parts, fn {b, bucket_seq}, parts ->
+          {from, to} = {b * bucket_us, (b + 1) * bucket_us}
 
-          if full? and cache != nil do
-            fold_memoized_bucket(
+          sum = fn from, to, parts ->
+            fold_window(
               table,
-              cache,
               id,
-              b,
-              b_start,
-              b_end,
+              from,
+              to,
               last_seq,
-              cache_key,
-              interval,
+              plan,
               view,
               columns,
               wanted,
               stats,
               max,
-              fast?,
               parts
             )
+          end
+
+          # Later points of the bucket must not be in it, nor in what others find there.
+          if cache != nil and bucket_seq <= last_seq and filter.from <= from and filter.to >= to do
+            cache
+            |> kept({id, b, cache_key}, bucket_seq, fn -> sum.(from, to, %{}) end)
+            |> merge_bucket_parts(parts, max)
           else
-            fold_bucket_into(
-              table,
-              id,
-              b,
-              max(filter.from, b_start),
-              min(filter.to, b_end),
-              last_seq,
-              interval,
-              view,
-              columns,
-              wanted,
-              stats,
-              max,
-              fast?,
-              parts
-            )
+            sum.(max(filter.from, from), min(filter.to, to), parts)
           end
         end)
       end)
@@ -744,81 +725,19 @@ defmodule TempoDB.Aggregate do
 
   @max_bucket_cache 4_096
 
-  defp fold_memoized_bucket(
-         table,
-         cache,
-         id,
-         b,
-         b_start,
-         b_end,
-         last_seq,
-         cache_key,
-         interval,
-         view,
-         columns,
-         wanted,
-         stats,
-         max,
-         fast?,
-         parts
-       ) do
-    case :ets.lookup(cache, {:seq, id, b}) do
-      [{_, b_seq}] when b_seq <= last_seq ->
-        entry_key = {:agg, id, b, b_seq, cache_key}
+  # The sums of a bucket as of its highest sequence. Those of an older one are replaced.
+  defp kept(cache, key, seq, fun) do
+    case :ets.lookup(cache, key) do
+      [{_, ^seq, parts}] ->
+        parts
 
-        case :ets.lookup(cache, entry_key) do
-          [{_, cached_parts}] ->
-            merge_bucket_parts(cached_parts, parts, max)
+      found ->
+        parts = fun.()
 
-          [] ->
-            bucket_parts =
-              fold_bucket_into(
-                table,
-                id,
-                b,
-                b_start,
-                b_end,
-                b_seq,
-                interval,
-                view,
-                columns,
-                wanted,
-                stats,
-                max,
-                fast?,
-                %{}
-              )
+        if found != [] or :ets.info(cache, :size) < @max_bucket_cache,
+          do: :ets.insert(cache, {key, seq, parts})
 
-            case :ets.lookup(cache, {:seq, id, b}) do
-              [{_, ^b_seq}] ->
-                if :ets.info(cache, :size) < @max_bucket_cache do
-                  :ets.insert(cache, {entry_key, bucket_parts})
-                end
-
-              _ ->
-                :ok
-            end
-
-            merge_bucket_parts(bucket_parts, parts, max)
-        end
-
-      _ ->
-        fold_bucket_into(
-          table,
-          id,
-          b,
-          b_start,
-          b_end,
-          last_seq,
-          interval,
-          view,
-          columns,
-          wanted,
-          stats,
-          max,
-          fast?,
-          parts
-        )
+        parts
     end
   end
 
@@ -833,163 +752,27 @@ defmodule TempoDB.Aggregate do
     Enum.reduce(bucket_parts, parts, fn entry, acc -> add_group(entry, acc, max) end)
   end
 
-  defp fold_bucket_into(
-         table,
-         id,
-         b,
-         from,
-         to,
-         last_seq,
-         interval,
-         view,
-         [field_at],
-         wanted,
-         [:count, :sum],
-         max,
-         true,
-         parts
-       ) do
-    tag_at =
-      case view.tags do
-        [{_, at}] -> at
-        [] -> nil
-      end
-
-    window = Integer.floor_div(from, interval) * interval
-
-    # Fast path: single projected ETS select, flat `{count, sum}` accumulators, no per-row rescue.
-    try do
-      acc =
-        Buffer.fold_bucket_projected(
-          table,
-          id,
-          b,
-          from,
-          to,
-          last_seq,
-          tag_at,
-          field_at,
-          wanted,
-          %{},
-          fn _time, tag, val, open ->
-            case val do
-              nil ->
-                case open do
-                  %{^tag => _} -> open
-                  _ -> Map.put(open, tag, {0, nil})
-                end
-
-              v ->
-                case open do
-                  %{^tag => {n, nil}} -> %{open | tag => {n + 1, v}}
-                  %{^tag => {n, sum}} -> %{open | tag => {n + 1, sum + v}}
-                  _ -> Map.put(open, tag, {1, v})
-                end
-            end
-          end
-        )
-
-      Enum.reduce(acc, parts, fn {tag, {n, sum}}, parts ->
-        group = if tag_at == nil, do: {}, else: {tag}
-        add_group({{window, group}, [%{count: n, sum: sum}]}, parts, max)
-      end)
-    rescue
-      ArithmeticError ->
-        # Overflow on float addition: fall back to safe `plus/2` path for this bucket.
-        fold_bucket_general(
-          table,
-          id,
-          b,
-          from,
-          to,
-          last_seq,
-          interval,
-          view,
-          [field_at],
-          wanted,
-          [:count, :sum],
-          max,
-          parts
-        )
-    end
-  end
-
-  defp fold_bucket_into(
-         table,
-         id,
-         b,
-         from,
-         to,
-         last_seq,
-         interval,
-         view,
-         columns,
-         wanted,
-         stats,
-         max,
-         _fast?,
-         parts
-       ) do
-    fold_bucket_general(
-      table,
-      id,
-      b,
-      from,
-      to,
-      last_seq,
-      interval,
-      view,
-      columns,
-      wanted,
-      stats,
-      max,
-      parts
-    )
-  end
-
-  defp fold_bucket_general(
-         table,
-         id,
-         b,
-         from,
-         to,
-         last_seq,
-         interval,
-         view,
-         columns,
-         wanted,
-         stats,
-         max,
-         parts
-       ) do
-    group = picker(view.tags)
-    zero = Enum.map(stats, &if(&1 == :count, do: 0))
-    none = Enum.map(columns, fn _ -> zero end)
-    step = make_step(interval, group, columns, none, stats, max)
-    till = if interval, do: from, else: to
-    state = {0, till, %{}, parts}
-    state = Buffer.fold_bucket(table, id, b, from, to, last_seq, state, step, wanted)
-    close(state, elem(state, 2), elem(state, 3), stats)
-  end
-
   defp add_memory_general(snapshot, filter, plan, view, stats, max, parts) do
-    interval = plan.interval
-    group = picker(view.tags)
     columns = Enum.map(view.fields, &elem(&1, 1))
     wanted = Enum.map(filter.tags, fn {name, value} -> {view.tag_at[name], value} end)
-    zero = Enum.map(stats, &if(&1 == :count, do: 0))
-    none = Enum.map(columns, fn _ -> zero end)
-    step = make_step(interval, group, columns, none, stats, max)
-
-    # Without windows there is one, which has everything.
-    till = if interval, do: filter.from, else: filter.to
+    %{from: from, to: to} = filter
 
     Enum.reduce(snapshot.tables, parts, fn {table, last_seq}, parts ->
-      state = {0, till, %{}, parts}
       id = snapshot.schema.id
-      state = Buffer.fold(table, id, filter.from, filter.to, last_seq, state, step, wanted)
-      close(state, elem(state, 2), elem(state, 3), stats)
+      fold_window(table, id, from, to, last_seq, plan, view, columns, wanted, stats, max, parts)
     end)
+  end
+
+  defp fold_window(table, id, from, to, last_seq, plan, view, columns, wanted, stats, max, parts) do
+    zero = Enum.map(stats, &if(&1 == :count, do: 0))
+    none = Enum.map(columns, fn _ -> zero end)
+    step = make_step(plan.interval, picker(view.tags), columns, none, stats, max)
+
+    # Without windows there is one, which has everything.
+    till = if plan.interval, do: from, else: to
+    state = {0, till, %{}, parts}
+    state = Buffer.fold(table, id, from, to, last_seq, state, step, wanted)
+    close(state, elem(state, 2), elem(state, 3), stats)
   end
 
   defp make_step(interval, group, columns, none, stats, max) do

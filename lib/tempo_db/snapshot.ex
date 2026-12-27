@@ -6,7 +6,7 @@ defmodule TempoDB.Snapshot do
   # Native handles and counters are kept in the process dictionary under the lease, so that they
   # close whatever way a query ends, and so that queries of one process can overlap.
 
-  alias TempoDB.{Client, Options, Plan, Rollup, Schema, Segment}
+  alias TempoDB.{Buffer, Client, Options, Plan, Rollup, Schema, Segment}
   alias TempoDB.Storage.Layout
   alias TempoDB.Storage.Vortex, as: Adapter
 
@@ -329,10 +329,7 @@ defmodule TempoDB.Snapshot do
   @apart_rows 1_000
 
   def much_in_memory?(snapshot) do
-    Enum.any?(snapshot.tables, fn {table, _} ->
-      size = :ets.info(table, :size)
-      is_integer(size) and size >= @apart_rows
-    end)
+    Enum.any?(snapshot.tables, fn {table, _} -> Buffer.size(table) >= @apart_rows end)
   end
 
   def add_counters(snapshot, counters) do

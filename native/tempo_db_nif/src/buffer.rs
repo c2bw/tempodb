@@ -1,4 +1,4 @@
-//! Points in memory by column, see `docs/design-native-buffer.md` and `lib/tempo_db/native_buffer.ex`.
+//! Points in memory by column, see `docs/design-native-buffer.md` and `lib/tempo_db/buffer.ex`.
 //!
 //! Rows are only added, with rising sequences, so the highest sequence of some moment is a view that does not change.
 //!
@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
 
 use rustler::types::tuple::make_tuple;
 use rustler::{
-    Atom, Binary, Encoder, Env, Error, NewBinary, NifResult, Resource, ResourceArc, Term,
+    Atom, Binary, Encoder, Env, Error, LocalPid, Monitor, NewBinary, NifResult, Resource,
+    ResourceArc, Term,
 };
 
 use crate::atoms;
@@ -21,6 +22,8 @@ use crate::fit::{ABSENT, Type, kind_of};
 /// The length of a bucket in microseconds. Windows of 5 minutes, an hour or a day have whole buckets.
 const BUCKET: i64 = 300_000_000;
 const BUCKETS_OF_A_DAY: i64 = 86_400_000_000 / BUCKET;
+/// A call that must be short does not look at more buckets.
+const SHORT_BUCKETS: usize = 1_000;
 /// The number of a tag that is absent.
 const NONE: u32 = u32::MAX;
 
@@ -293,12 +296,19 @@ type Shared = Arc<RwLock<Bucket>>;
 #[derive(Default)]
 struct Table {
     buckets: BTreeMap<Key, Shared>,
-    /// Tag values by number, and the other way round.
+    dictionary: Dictionary,
+    /// The newest schemas that inserts came with.
+    shapes: HashMap<u32, Arc<Shape>>,
+}
+
+/// Tag values by number, and the other way round.
+#[derive(Default)]
+struct Dictionary {
     names: Vec<Arc<[u8]>>,
     numbers: HashMap<Arc<[u8]>, u32>,
 }
 
-impl Table {
+impl Dictionary {
     fn number(&mut self, name: &[u8]) -> u32 {
         if let Some(&number) = self.numbers.get(name) {
             return number;
@@ -311,16 +321,30 @@ impl Table {
     }
 }
 
+#[derive(Default)]
+struct Written {
+    /// The last sequence.
+    last: i64,
+    /// How many tag values inserts have counted.
+    names: usize,
+}
+
 pub struct Buffer {
     /// Nothing, once it was deleted.
     table: RwLock<Option<Table>>,
-    /// The last sequence.
-    writer: Mutex<i64>,
+    writer: Mutex<Written>,
     rows: AtomicUsize,
 }
 
 #[rustler::resource_impl]
-impl Resource for Buffer {}
+impl Resource for Buffer {
+    const IMPLEMENTS_DOWN: bool = true;
+
+    /// The process that made it has ended without deleting it. As with ETS, that ends the buffer too.
+    fn down<'a>(&'a self, _env: Env<'a>, _pid: LocalPid, _monitor: Monitor) {
+        self.clear();
+    }
+}
 
 /// The bytes of a payload that are still to come.
 struct Bytes<'b>(&'b [u8]);
@@ -393,6 +417,7 @@ enum Value<'b> {
 /// Rows that follow each other in a payload and in a bucket.
 struct Run<'b> {
     key: Key,
+    shape: Arc<Shape>,
     rows: usize,
     bytes: Bytes<'b>,
 }
@@ -406,10 +431,10 @@ struct Checked<'b> {
 }
 
 fn check<'b>(
-    table: &mut Table,
+    dictionary: &mut Dictionary,
     payload: &'b [u8],
     count: usize,
-    shapes: &HashMap<u32, Shape>,
+    shapes: &HashMap<u32, Arc<Shape>>,
 ) -> Done<Checked<'b>> {
     let mut bytes = Bytes(payload);
     let mut found = Checked {
@@ -431,6 +456,7 @@ fn check<'b>(
             Some(run) if run.key == key => run.rows += 1,
             _ => found.runs.push(Run {
                 key,
+                shape: shape.clone(),
                 rows: 1,
                 bytes: start,
             }),
@@ -444,7 +470,7 @@ fn check<'b>(
                         .and_then(|size| bytes.text(size))
                         .ok_or(Fail::Malformed(atoms::string()))?;
                     found.text += name.len();
-                    table.number(name)
+                    dictionary.number(name)
                 }
             };
             found.tags.push(number);
@@ -470,10 +496,10 @@ fn append(
     bucket: &mut Bucket,
     run: &mut Run,
     tags: &mut std::slice::Iter<u32>,
-    shape: &Shape,
     seq: &mut i64,
 ) -> Done<usize> {
-    let bytes = bucket.widen(shape)?;
+    let shape = run.shape.clone();
+    let bytes = bucket.widen(&shape)?;
     bucket.order = OnceLock::new();
 
     for _ in 0..run.rows {
@@ -518,26 +544,27 @@ impl Buffer {
         payload: &[u8],
         count: usize,
         first: i64,
-        shapes: &HashMap<u32, Shape>,
+        shapes: Vec<(u32, Shape)>,
         wait: bool,
     ) -> Done<Added> {
-        let mut last = match self.writer.try_lock() {
-            Ok(last) => last,
+        let mut written = match self.writer.try_lock() {
+            Ok(written) => written,
             Err(TryLockError::WouldBlock) if !wait => return Err(Fail::Busy),
             Err(TryLockError::WouldBlock) => self.writer.lock().map_err(|_| Fail::Broken)?,
             Err(TryLockError::Poisoned(_)) => return Err(Fail::Broken),
         };
-        if first <= *last {
+        if first <= written.last {
             return Err(Fail::Refused);
         }
 
         // All is checked before anything is added.
-        let (mut found, buckets, places, mut new) = {
+        let (mut found, buckets, places, names) = {
             let mut table = write(&self.table, wait)?;
             let table = table.as_mut().ok_or(Fail::Refused)?;
-            let names = table.names.len();
-            let found = check(table, payload, count, shapes)?;
-            let names = table.names.len() - names;
+            for (id, shape) in shapes {
+                table.shapes.insert(id, Arc::new(shape));
+            }
+            let found = check(&mut table.dictionary, payload, count, &table.shapes)?;
             let mut buckets: Vec<Shared> = Vec::new();
             let mut known: HashMap<Key, usize> = HashMap::new();
             let places: Vec<usize> = found
@@ -550,16 +577,18 @@ impl Buffer {
                     })
                 })
                 .collect();
-            (found, buckets, places, names * NAME_BYTES)
+            (found, buckets, places, table.dictionary.names.len())
         };
 
         let mut tags = found.tags.iter();
         let mut seq = first;
+        // Also those of an insert that then was busy or refused.
+        let mut new = (names - written.names) * NAME_BYTES;
 
         if wait {
             for (run, &place) in found.runs.iter_mut().zip(&places) {
                 let mut bucket = write(&buckets[place], true)?;
-                new += append(&mut bucket, run, &mut tags, &shapes[&run.key.0], &mut seq)?;
+                new += append(&mut bucket, run, &mut tags, &mut seq)?;
             }
         } else {
             // All of them or none, as the caller tries again with the whole payload.
@@ -568,17 +597,14 @@ impl Buffer {
                 .map(|bucket| write(bucket, false))
                 .collect::<Done<Vec<_>>>()?;
             for (run, &place) in found.runs.iter_mut().zip(&places) {
-                new += append(
-                    &mut held[place],
-                    run,
-                    &mut tags,
-                    &shapes[&run.key.0],
-                    &mut seq,
-                )?;
+                new += append(&mut held[place], run, &mut tags, &mut seq)?;
             }
         }
 
-        *last = seq - 1;
+        *written = Written {
+            last: seq - 1,
+            names,
+        };
         self.rows.fetch_add(count, Ordering::Relaxed);
 
         let mut days: BTreeMap<(u32, i64), usize> = BTreeMap::new();
@@ -593,6 +619,17 @@ impl Buffer {
             found.columns,
             new + found.text / SPARE_TEXT,
         ))
+    }
+
+    /// Frees the memory, also if someone still refers to the buffer.
+    fn clear(&self) {
+        // What a panic left behind is of no use, but can be freed.
+        let table = self
+            .table
+            .write()
+            .unwrap_or_else(|broken| broken.into_inner())
+            .take();
+        drop(table);
     }
 
     fn with_table<T>(&self, wait: bool, fun: impl FnOnce(&Table) -> T) -> Done<T> {
@@ -625,6 +662,33 @@ impl Buffer {
             };
             found.map(|(&(_, number), bucket)| (number, bucket.clone()))
         })
+    }
+
+    /// The numbers of the buckets from one to another that have rows, with the last sequence of each.
+    fn buckets(&self, id: u32, from: i64, to: i64, wait: bool) -> Done<Vec<(i64, i64)>> {
+        if from >= to {
+            return Ok(Vec::new());
+        }
+        let (low, high) = (from.div_euclid(BUCKET), (to - 1).div_euclid(BUCKET));
+        let most = if wait { usize::MAX } else { SHORT_BUCKETS };
+        let found: Vec<(i64, Shared)> = self.with_table(wait, |table| {
+            table
+                .buckets
+                .range((Included((id, low)), Included((id, high))))
+                .take(most)
+                .map(|(&(_, number), bucket)| (number, bucket.clone()))
+                .collect()
+        })?;
+        if found.len() == most {
+            return Err(Fail::Busy);
+        }
+        let mut numbers = Vec::with_capacity(found.len());
+        for (number, bucket) in found {
+            if let Some(&last) = read(&bucket, wait)?.seqs.last() {
+                numbers.push((number, last));
+            }
+        }
+        Ok(numbers)
     }
 
     fn span(&self, id: u32, from: i64, to: i64, wait: bool) -> Done<Option<(i64, i64)>> {
@@ -674,8 +738,13 @@ fn rows<'a>(
 
     // A value without a number is in no row.
     let numbers = buffer.with_table(wait, |table| {
-        let number =
-            |(at, name): &(usize, Binary)| table.numbers.get(name.as_slice()).map(|&n| (*at, n));
+        let number = |(at, name): &(usize, Binary)| {
+            table
+                .dictionary
+                .numbers
+                .get(name.as_slice())
+                .map(|&n| (*at, n))
+        };
         wanted.iter().map(number).collect::<Option<Vec<_>>>()
     })?;
     let Some(wanted) = numbers else {
@@ -736,9 +805,9 @@ fn rows<'a>(
                         let terms: Vec<Term> = buffer.with_table(wait, |table| {
                             let name = |&number: &u32| match number {
                                 NONE => atoms::nil().encode(env),
-                                _ => *names
-                                    .entry(number)
-                                    .or_insert_with(|| binary(env, &table.names[number as usize])),
+                                _ => *names.entry(number).or_insert_with(|| {
+                                    binary(env, &table.dictionary.names[number as usize])
+                                }),
                             };
                             set.iter().map(name).collect()
                         })?;
@@ -772,25 +841,23 @@ fn rows<'a>(
     end(found)
 }
 
+/// A buffer that lasts until `buffer_delete`, or until the end of the process that calls this.
 #[rustler::nif]
-fn buffer_new() -> ResourceArc<Buffer> {
-    ResourceArc::new(Buffer {
+fn buffer_new(env: Env) -> NifResult<ResourceArc<Buffer>> {
+    let buffer = ResourceArc::new(Buffer {
         table: RwLock::new(Some(Table::default())),
-        writer: Mutex::new(0),
+        writer: Mutex::default(),
         rows: AtomicUsize::new(0),
-    })
+    });
+    // There is none if that process has ended already.
+    env.monitor(&buffer, &env.pid()).ok_or(Error::BadArg)?;
+    Ok(buffer)
 }
 
 /// Frees the memory, also if someone still refers to the buffer.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn buffer_delete(buffer: ResourceArc<Buffer>) -> NifResult<Atom> {
-    // What a panic left behind is of no use, but can be freed.
-    let table = buffer
-        .table
-        .write()
-        .unwrap_or_else(|broken| broken.into_inner())
-        .take();
-    drop(table);
+    buffer.clear();
     Ok(atoms::ok())
 }
 
@@ -812,9 +879,9 @@ fn insert<'a>(
                 .map_err(|_| Error::BadArg)?;
             Ok((id, Shape { tags, fields }))
         })
-        .collect::<NifResult<HashMap<_, _>>>()?;
+        .collect::<NifResult<Vec<_>>>()?;
 
-    let added = buffer.insert(payload.as_slice(), counts.0, counts.1, &shapes, wait);
+    let added = buffer.insert(payload.as_slice(), counts.0, counts.1, shapes, wait);
     answer(
         env,
         added.map(|(days, text, columns, new)| (atoms::ok(), days, text, columns, new).encode(env)),
@@ -896,6 +963,38 @@ fn buffer_span_short<'a>(
     )
 }
 
+#[rustler::nif(schedule = "DirtyCpu")]
+fn buffer_buckets<'a>(
+    env: Env<'a>,
+    buffer: ResourceArc<Buffer>,
+    id: u32,
+    from: i64,
+    to: i64,
+) -> NifResult<Term<'a>> {
+    answer(
+        env,
+        buffer
+            .buckets(id, from, to, true)
+            .map(|all| all.encode(env)),
+    )
+}
+
+#[rustler::nif]
+fn buffer_buckets_short<'a>(
+    env: Env<'a>,
+    buffer: ResourceArc<Buffer>,
+    id: u32,
+    from: i64,
+    to: i64,
+) -> NifResult<Term<'a>> {
+    answer(
+        env,
+        buffer
+            .buckets(id, from, to, false)
+            .map(|all| all.encode(env)),
+    )
+}
+
 #[rustler::nif]
 fn buffer_size(buffer: ResourceArc<Buffer>) -> usize {
     buffer.rows.load(Ordering::Relaxed)
@@ -907,12 +1006,14 @@ fn buffer_memory<'a>(env: Env<'a>, buffer: ResourceArc<Buffer>) -> NifResult<Ter
     let measure = || {
         let (buckets, names) = buffer.with_table(true, |table| {
             // A name has two counters before it. The map has a byte and a pair for each place, and some are free.
-            let names: usize = table
+            let dictionary = &table.dictionary;
+            let names: usize = dictionary
                 .names
                 .iter()
                 .map(|name| allocated(name.len() + 16))
                 .sum();
-            let more = table.names.capacity() * 16 + table.numbers.capacity() * 8 / 7 * 25;
+            let more =
+                dictionary.names.capacity() * 16 + dictionary.numbers.capacity() * 8 / 7 * 25;
             (
                 table.buckets.values().cloned().collect::<Vec<_>>(),
                 names + more,

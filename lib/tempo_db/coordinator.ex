@@ -7,8 +7,8 @@ defmodule TempoDB.Coordinator do
   use GenServer
   require Logger
 
-  alias TempoDB.{Buffer, Compaction, Options, Plan, Rollup, Schema, Segment, Telemetry}
-  alias TempoDB.Storage.{Checkpoint, Disk, Layout, Lock, Manifest, Recovery, Tables, WAL}
+  alias TempoDB.{Buffer, Compaction, Native, Options, Plan, Rollup, Schema, Segment, Telemetry}
+  alias TempoDB.Storage.{Checkpoint, Codec, Disk, Layout, Lock, Manifest, Recovery, Tables, WAL}
   alias TempoDB.Storage.Vortex, as: Adapter
 
   @max_backoff 30_000
@@ -16,6 +16,8 @@ defmodule TempoDB.Coordinator do
   # A group of writes takes no more along once its frames have this size.
   @group_bytes 1024 * 1024
   @first_time Plan.first_time()
+  # Where the rows begin in a payload with no new schemas.
+  @no_schemas 2
 
   def start_link({options, kind}) do
     name = if options.name, do: [name: options.name], else: []
@@ -34,6 +36,7 @@ defmodule TempoDB.Coordinator do
     disk = %Disk{hook: options.fault_hook}
 
     with {:ok, _version} <- Adapter.available(),
+         :ok <- Native.available(),
          {:ok, root} <- Layout.real_path(options.path),
          :ok <- Layout.create_root(disk, root),
          {:ok, filesystem} <- Layout.filesystem(root),
@@ -183,14 +186,14 @@ defmodule TempoDB.Coordinator do
   defp request(%{wal: nil} = state, {:write, _, _}, _from),
     do: {:reply, unavailable(state.problems[:log]), state}
 
-  defp request(%{wal: nil} = state, {:write_fitted, _, _, _, _, _, _}, _from),
+  defp request(%{wal: nil} = state, {:write_fitted, _, _, _, _, _}, _from),
     do: {:reply, unavailable(state.problems[:log]), state}
 
   defp request(state, {:write, points, bytes}, from),
     do: {:noreply, state |> gather({:normal, from, points, bytes}) |> commit_group(state)}
 
-  defp request(state, {:write_fitted, versions, count, bytes, payload, min_ts, rows}, from) do
-    write = {:fitted, from, versions, count, bytes, payload, min_ts, rows}
+  defp request(state, {:write_fitted, versions, count, bytes, payload, min_ts}, from) do
+    write = {:fitted, from, versions, count, bytes, payload, min_ts}
     {:noreply, state |> gather(write) |> commit_group(state)}
   end
 
@@ -318,10 +321,10 @@ defmodule TempoDB.Coordinator do
         {:normal, from, points, bytes} |> join(group) |> more(left - 1)
 
       {:"$gen_call", from,
-       {:request, key, {:write_fitted, versions, count, bytes, payload, min_ts, rows}}} ->
+       {:request, key, {:write_fitted, versions, count, bytes, payload, min_ts}}} ->
         :ets.delete(group.state.slots, key)
 
-        {:fitted, from, versions, count, bytes, payload, min_ts, rows}
+        {:fitted, from, versions, count, bytes, payload, min_ts}
         |> join(group)
         |> more(left - 1)
     after
@@ -331,16 +334,21 @@ defmodule TempoDB.Coordinator do
 
   defp join({:normal, from, points, bytes}, %{state: state} = group) do
     with {:ok, batch} <- prepare(points, state),
-         frame = WAL.frame(state.last_seq + 1, batch.new, batch.rows),
-         size = IO.iodata_length(frame),
+         {payload, at} = WAL.payload(batch.new, batch.rows),
+         first_seq = state.last_seq + 1,
+         size = WAL.overhead() + byte_size(payload),
          :ok <- check_frame_size(size, state.options),
          :ok <- room(batch.count, bytes, state) do
+      state = accept(state, batch, bytes)
+      # `floors` has the IDs of all measurements in the batch.
+      schemas = Map.take(state.schemas, Map.keys(batch.floors))
+
       %{
         group
-        | state: accept(state, batch, bytes),
-          frames: [frame | group.frames],
+        | state: state,
+          frames: [WAL.seal_payload(first_seq, batch.count, payload) | group.frames],
           size: group.size + size,
-          rows: [{:normal, batch.rows, bytes} | group.rows],
+          rows: [{rows_of(payload, at), batch.count, first_seq, schemas, bytes} | group.rows],
           bytes: group.bytes + bytes,
           taken: [from | group.taken]
       }
@@ -350,13 +358,17 @@ defmodule TempoDB.Coordinator do
   end
 
   defp join(
-         {:fitted, from, versions, count, bytes, payload, min_ts, rows},
+         {:fitted, from, versions, count, bytes, payload, min_ts},
          %{state: state} = group
        ) do
-    with :ok <- check_fitted_fresh(min_ts, rows, state),
-         {frame, size, entry} <- fitted_frame(versions, count, bytes, payload, rows, state),
+    with :ok <- check_fitted_fresh(min_ts, versions, count, payload, state),
+         {payload, at} = newest(versions, count, payload, state),
+         first_seq = state.last_seq + 1,
+         size = WAL.overhead() + byte_size(payload),
          :ok <- check_frame_size(size, state.options),
          :ok <- room(count, bytes, state) do
+      schemas = Map.take(state.schemas, Map.keys(versions))
+
       next_state = %{
         state
         | last_seq: state.last_seq + count,
@@ -370,9 +382,9 @@ defmodule TempoDB.Coordinator do
       %{
         group
         | state: next_state,
-          frames: [frame | group.frames],
+          frames: [WAL.seal_payload(first_seq, count, payload) | group.frames],
           size: group.size + size,
-          rows: [entry | group.rows],
+          rows: [{rows_of(payload, at), count, first_seq, schemas, bytes} | group.rows],
           bytes: group.bytes + bytes,
           taken: [from | group.taken]
       }
@@ -381,7 +393,7 @@ defmodule TempoDB.Coordinator do
     end
   end
 
-  defp check_fitted_fresh(min_ts, rows, state) do
+  defp check_fitted_fresh(min_ts, versions, count, payload, state) do
     Enum.reduce_while(min_ts, :ok, fn {id, min_time}, :ok ->
       schema = Map.fetch!(state.schemas, id)
       floor = floor(state, schema.measurement, id)
@@ -389,7 +401,10 @@ defmodule TempoDB.Coordinator do
       if min_time >= floor do
         {:cont, :ok}
       else
-        idx = find_expired_index(rows, id, floor, 0)
+        index =
+          versions
+          |> decode(count, payload, state)
+          |> Enum.find_index(fn {of, {{time, _}, _, _}} -> of == id and time < floor end)
 
         {:halt,
          {:error,
@@ -397,39 +412,35 @@ defmodule TempoDB.Coordinator do
            %{
              measurement: schema.measurement,
              before: DateTime.from_unix!(floor, :microsecond),
-             index: idx
+             index: index
            }}}}
       end
     end)
   end
 
-  defp find_expired_index([{id, time, _, _} | _], id, floor, idx) when time < floor, do: idx
-
-  defp find_expired_index([_ | rest], id, floor, idx),
-    do: find_expired_index(rest, id, floor, idx + 1)
-
-  defp find_expired_index([], _, _, idx), do: idx
-
-  defp fitted_frame(versions, count, bytes, payload, rows, state) do
-    first_seq = state.last_seq + 1
-
-    if Enum.all?(versions, fn {id, ver} -> Map.fetch!(state.schemas, id).version == ver end) do
-      frame = WAL.seal_payload(first_seq, count, payload)
-      {frame, 28 + byte_size(payload), {:fitted, first_seq, rows, bytes}}
+  # The payload with all columns that its measurements have by now, and at which byte its rows begin. Mostly that is what
+  # the caller made. But a schema can have got more columns since the caller looked at it.
+  defp newest(versions, count, payload, state) do
+    if Enum.all?(versions, fn {id, version} -> state.schemas[id].version == version end) do
+      {payload, @no_schemas}
     else
-      # Rare race: schema evolved between caller reading epoch and Coordinator receiving write.
-      padded =
-        rows
-        |> Enum.with_index(first_seq)
-        |> Enum.map(fn {{id, t, tags, fields}, seq} ->
-          schema = Map.fetch!(state.schemas, id)
-          {id, Schema.pad({{t, seq}, tags, fields}, schema)}
-        end)
+      rows =
+        for {id, row} <- decode(versions, count, payload, state),
+            do: {id, Schema.pad(row, Map.fetch!(state.schemas, id))}
 
-      frame = WAL.frame(first_seq, [], padded)
-      {frame, IO.iodata_length(frame), {:normal, padded, bytes}}
+      WAL.payload([], rows)
     end
   end
+
+  # The rows of a payload that a caller made with these versions of the schemas.
+  defp decode(versions, count, payload, state) do
+    schemas = Map.new(versions, fn {id, _} = key -> {id, Map.fetch!(state.versions, key)} end)
+    rows = rows_of(payload, @no_schemas)
+    {:ok, rows} = Codec.run(fn -> Codec.take_rows(rows, state.last_seq + 1, count, schemas) end)
+    rows
+  end
+
+  defp rows_of(payload, at), do: binary_part(payload, at, byte_size(payload) - at)
 
   defp check_frame_size(size, options) do
     if size <= options.max_batch_bytes,
@@ -535,8 +546,10 @@ defmodule TempoDB.Coordinator do
   defp too_large(option, limit),
     do: {:error, {:batch_too_large, %{option: option, limit: limit}}}
 
+  # What the points of a group take besides the estimate is known only once they are in the buffer. So one group can go
+  # beyond the limit by that.
   defp room(rows, bytes, state) do
-    {used_rows, used_bytes} = usage(state)
+    {used_rows, used_bytes} = usage(state, &Buffer.memory/1)
 
     cond do
       # It would not fit even with nothing else in memory.
@@ -569,16 +582,7 @@ defmodule TempoDB.Coordinator do
 
     case result do
       {:ok, wal} ->
-        active =
-          group.rows
-          |> Enum.reverse()
-          |> Enum.reduce(state.active, fn
-            {:fitted, first_seq, rows, b}, active ->
-              Buffer.insert_fitted(active, rows, first_seq, b)
-
-            {:normal, rows, b}, active ->
-              Buffer.insert(active, rows, b)
-          end)
+        active = group.rows |> Enum.reverse() |> Enum.reduce(state.active, &insert/2)
 
         schema_changed? =
           group.state.schemas != state.schemas or group.state.floors != state.floors
@@ -601,6 +605,14 @@ defmodule TempoDB.Coordinator do
         reply_all(taken ++ refused)
         state
     end
+  end
+
+  # The payload is ours. Should the buffer still refuse it, then this ends the instance, whose log has the points.
+  defp insert({rows, count, first_seq, schemas, bytes}, active) do
+    {:ok, next} = Buffer.insert(active, rows, count, first_seq, schemas)
+
+    # Callers count a point without the columns that it lacks. That is what the limits always went by.
+    %{next | bytes: active.bytes + bytes}
   end
 
   defp answer(state, group) do
@@ -657,7 +669,10 @@ defmodule TempoDB.Coordinator do
   defp arm_timer(state, _before), do: state
 
   defp maybe_flush(%{active: active, options: options} = state) do
-    if active.rows >= options.flush_rows or active.bytes >= options.flush_bytes or
+    # Few points in each bucket take far more than the estimate. Then the limit would be reached before a flush begins.
+    much? = Buffer.memory(active) >= max(options.flush_bytes, div(options.max_buffer_bytes, 2))
+
+    if active.rows >= options.flush_rows or active.bytes >= options.flush_bytes or much? or
          state.flush_due or state.waiters != [],
        do: start_flush(state),
        else: state
@@ -1584,6 +1599,10 @@ defmodule TempoDB.Coordinator do
 
     Lock.release(state.lock)
 
+    # The end of this process would free them too, but on a scheduler that others need.
+    buffers = [state.active | if(state.frozen, do: [state.frozen.buffer], else: [])]
+    Enum.each(buffers ++ state.retired, &Buffer.delete/1)
+
     if state.closing do
       errors =
         for {:error, _} = error <- [state.closing.flushed, state.closing.drained], do: error
@@ -1612,13 +1631,14 @@ defmodule TempoDB.Coordinator do
 
   ## State
 
-  defp usage(%{active: active, frozen: frozen}) do
-    sealed = if frozen, do: frozen.buffer, else: %{rows: 0, bytes: 0}
-    {active.rows + sealed.rows, active.bytes + sealed.bytes}
+  # Rows and bytes in memory, as the estimate or as `Buffer.memory/1`.
+  defp usage(%{active: active, frozen: frozen}, bytes) do
+    all = if frozen, do: [active, frozen.buffer], else: [active]
+    {all |> Enum.map(& &1.rows) |> Enum.sum(), all |> Enum.map(bytes) |> Enum.sum()}
   end
 
   defp publish_usage(state) do
-    :atomics.put(state.buffered, 1, elem(usage(state), 1))
+    :atomics.put(state.buffered, 1, elem(usage(state, &Buffer.memory/1), 1))
     state
   end
 
@@ -1632,7 +1652,7 @@ defmodule TempoDB.Coordinator do
   defp solved(state, part), do: %{state | problems: Map.delete(state.problems, part)}
 
   defp describe(state) do
-    {rows, bytes} = usage(state)
+    {rows, bytes} = usage(state, & &1.bytes)
 
     measurements =
       Map.new(state.schemas, fn {id, schema} ->

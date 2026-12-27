@@ -385,9 +385,9 @@ defmodule TempoDB.Import do
 
     request =
       with %Schema{} = schema <- known(context, measurement),
-           {payload, first, rows} <- fit(points, schema, context.options, <<0::16>>, nil, []) do
+           {payload, first} <- fit(points, schema, context.options, <<0::16>>, nil) do
         %{id: id, version: version} = schema
-        {:write_fitted, %{id => version}, count, bytes, payload, %{id => first}, rows}
+        {:write_fitted, %{id => version}, count, bytes, payload, %{id => first}}
       else
         _ -> {:write, points, bytes}
       end
@@ -405,15 +405,15 @@ defmodule TempoDB.Import do
     ArgumentError -> nil
   end
 
-  # The payload of a frame without new schemas, the lowest time, and the rows.
-  defp fit([], _, _, payload, first, rows), do: {payload, first, Enum.reverse(rows)}
+  # The payload of a frame without new schemas, and the lowest time.
+  defp fit([], _, _, payload, first), do: {payload, first}
 
-  defp fit([{_, time, _, _} = point | points], %{id: id} = schema, options, payload, first, rows) do
+  defp fit([{_, time, _, _} = point | points], %{id: id} = schema, options, payload, first) do
     case Schema.fit(schema, point, options) do
       {:ok, ^schema, tags, fields} ->
         payload = Codec.row(payload, id, {{time, nil}, tags, fields})
         first = if first == nil or time < first, do: time, else: first
-        fit(points, schema, options, payload, first, [{id, time, tags, fields} | rows])
+        fit(points, schema, options, payload, first)
 
       _ ->
         nil

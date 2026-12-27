@@ -1,7 +1,6 @@
 defmodule TempoDB.Native do
   @moduledoc false
-  # The functions of `native/tempo_db_nif`. Without the library each returns the error of `status/0`, and its caller goes on in
-  # Elixir. `config :tempo_db, native: false` leaves the library out.
+  # The functions of `native/tempo_db_nif`. Without the library each returns the error of `status/0`, and no database opens.
 
   use Rustler, otp_app: :tempo_db, crate: "tempo_db_nif"
 
@@ -17,12 +16,7 @@ defmodule TempoDB.Native do
         defoverridable rustler_init: 0
 
         def rustler_init do
-          result =
-            if Application.get_env(:tempo_db, :native, true),
-              do: super(),
-              else: {:error, :disabled}
-
-          :persistent_term.put(__MODULE__, result)
+          :persistent_term.put(__MODULE__, super())
           :ok
         end
       end
@@ -36,13 +30,19 @@ defmodule TempoDB.Native do
     :persistent_term.get(__MODULE__)
   end
 
+  @doc "Tells whether the library is there."
+  def available do
+    with {:error, reason} <- status(),
+         do: {:error, {:native_unavailable, %{library: :tempo_db, reason: reason}}}
+  end
+
   @doc """
   Fits and encodes a batch, see `TempoDB.Fit`. Returns `:clock` if a point has no time and `now` is nil, and
   `:fallback` for all that does not fit.
   """
   def fit_batch(_entries, _ids, _schemas, _limits, _now), do: :persistent_term.get(__MODULE__)
 
-  # The functions of `TempoDB.NativeBuffer`. Those with `short` stay on a normal scheduler, and return `:busy` where
+  # The functions of `TempoDB.Buffer`. Those with `short` stay on a normal scheduler, and return `:busy` where
   # they would have to wait.
   def buffer_new, do: :persistent_term.get(__MODULE__)
   def buffer_delete(_buffer), do: :persistent_term.get(__MODULE__)
@@ -55,6 +55,8 @@ defmodule TempoDB.Native do
   def buffer_read_short(_buffer, _query, _wanted, _place), do: :persistent_term.get(__MODULE__)
   def buffer_span(_buffer, _id, _from, _to), do: :persistent_term.get(__MODULE__)
   def buffer_span_short(_buffer, _id, _from, _to), do: :persistent_term.get(__MODULE__)
+  def buffer_buckets(_buffer, _id, _from, _to), do: :persistent_term.get(__MODULE__)
+  def buffer_buckets_short(_buffer, _id, _from, _to), do: :persistent_term.get(__MODULE__)
   def buffer_size(_buffer), do: :persistent_term.get(__MODULE__)
   def buffer_memory(_buffer), do: :persistent_term.get(__MODULE__)
 end

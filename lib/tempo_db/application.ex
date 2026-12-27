@@ -5,9 +5,9 @@ defmodule TempoDB.Application do
 
   @impl true
   def start(_type, _args) do
-    with {:error, reason} when reason != :disabled <- TempoDB.Native.status() do
+    with {:error, reason} <- TempoDB.Native.status() do
       Logger.warning(
-        "TempoDB goes on without its native library, and is slower: #{inspect(reason)}"
+        "TempoDB cannot open a database without its native library: #{inspect(reason)}"
       )
     end
 

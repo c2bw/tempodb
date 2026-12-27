@@ -43,8 +43,11 @@ defmodule TempoDB.LifecycleTest do
           {:read, from} ->
             rows =
               for {table, last} <- snapshot.tables,
-                  {rows, :done} = Buffer.rows(table, 1, {0, 0}, 9 * @hour, last, 1000),
-                  {_, _, {value}} <- rows,
+                  value <-
+                    Buffer.fold(table, 1, 0, 9 * @hour, last, [], fn _, _, {v}, all ->
+                      [v | all]
+                    end)
+                    |> Enum.reverse(),
                   do: value
 
             send(from, {:rows, rows})
