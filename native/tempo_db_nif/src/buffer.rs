@@ -5,6 +5,7 @@
 //! There are three locks. `writer` is held for a whole insert. The lock of the table is held to look something up, and
 //! never while its holder waits for a bucket. A reader may take it while it holds a bucket. So nobody waits in a circle.
 
+mod columns;
 mod pack;
 mod sums;
 
@@ -161,6 +162,14 @@ impl Field {
                 let start = if at == 0 { 0 } else { ends[at - 1] };
                 binary(env, &all[start..ends[at]])
             }
+        }
+    }
+
+    /// The bytes of a string, and none for others.
+    fn text(&self, at: usize) -> usize {
+        match &self.values {
+            Values::Text(_, ends) => ends[at] - if at == 0 { 0 } else { ends[at - 1] },
+            _ => 0,
         }
     }
 
@@ -712,23 +721,22 @@ impl Buffer {
 /// `{id, from, to, last_seq, descending, rows to return, rows to look at}`
 type Query = (u32, i64, i64, i64, bool, usize, usize);
 
-fn rows<'a>(
-    env: Env<'a>,
+/// Gives the places of the rows of a query, one bucket after the other, to a function. Returns the place to go on from, or
+/// none after the last row.
+fn walk(
     buffer: &Buffer,
     query: Query,
-    wanted: Vec<(usize, Binary)>,
+    wanted: &[(usize, Binary)],
     mut place: (i64, i64),
     wait: bool,
-) -> Done<Term<'a>> {
+    mut each: impl FnMut(&Bucket, &[u32]) -> Done<()>,
+) -> Done<Option<(i64, i64)>> {
     let (id, from, to, last_seq, desc, count, mut steps) = query;
-    let mut found: Vec<Term> = Vec::new();
-    let end = |found: Vec<Term<'a>>| Ok((found, atoms::done()).encode(env));
-
-    let Some(wanted) = buffer.wanted(&wanted, wait)? else {
-        return end(found);
+    let Some(wanted) = buffer.wanted(wanted, wait)? else {
+        return Ok(None);
     };
     if from >= to {
-        return end(found);
+        return Ok(None);
     }
 
     let (mut low, mut high) = (from.div_euclid(BUCKET), (to - 1).div_euclid(BUCKET));
@@ -737,12 +745,8 @@ fn rows<'a>(
     } else {
         low = low.max(place.0.div_euclid(BUCKET));
     }
-
-    // Many rows have the same tags, and share them.
-    let mut names: HashMap<u32, Term> = HashMap::new();
-    let mut sets: HashMap<Vec<u32>, Term> = HashMap::new();
-    let mut set: Vec<u32> = Vec::new();
-    let mut values: Vec<Term> = Vec::new();
+    let mut found = 0;
+    let mut picked: Vec<u32> = Vec::new();
 
     while let Some((number, bucket)) = buffer.bucket(id, low, high, desc, wait)? {
         let bucket = read(&bucket, wait)?;
@@ -759,12 +763,12 @@ fn rows<'a>(
                 sorted.count(|(time, _)| time < to),
             )
         };
+        picked.clear();
 
         for n in 0..stop.saturating_sub(start) {
             let n = if desc { stop - 1 - n } else { start + n };
             let at = sorted.place(n);
             let seq = bucket.seqs[at];
-            place = (bucket.times[at], seq);
 
             let is = |&(tag, number): &(usize, u32)| {
                 bucket
@@ -773,40 +777,18 @@ fn rows<'a>(
                     .is_some_and(|column| column[at] == number)
             };
             if seq <= last_seq && wanted.iter().all(is) {
-                set.clear();
-                set.extend(bucket.tags.iter().map(|column| column[at]));
-
-                let tags = match sets.get(set.as_slice()) {
-                    Some(&tags) => tags,
-                    None => {
-                        let terms: Vec<Term> = buffer.with_table(wait, |table| {
-                            let name = |&number: &u32| match number {
-                                NONE => atoms::nil().encode(env),
-                                _ => *names.entry(number).or_insert_with(|| {
-                                    binary(env, &table.dictionary.names[number as usize])
-                                }),
-                            };
-                            set.iter().map(name).collect()
-                        })?;
-                        let tags = make_tuple(env, &terms);
-                        sets.insert(set.clone(), tags);
-                        tags
-                    }
-                };
-
-                values.clear();
-                values.extend(bucket.fields.iter().map(|field| field.term(env, at)));
-                found.push(make_tuple(
-                    env,
-                    &[place.encode(env), tags, make_tuple(env, &values)],
-                ));
+                picked.push(at as u32);
+                found += 1;
             }
 
             steps = steps.saturating_sub(1);
-            if steps == 0 || found.len() >= count {
-                return Ok((found, place).encode(env));
+            if steps == 0 || found >= count {
+                place = (bucket.times[at], seq);
+                each(&bucket, &picked)?;
+                return Ok(Some(place));
             }
         }
+        each(&bucket, &picked)?;
 
         if desc {
             high = number - 1
@@ -814,8 +796,83 @@ fn rows<'a>(
             low = number + 1
         }
     }
+    Ok(None)
+}
 
-    end(found)
+/// Terms for tag values. Many rows have the same ones, and share them.
+#[derive(Default)]
+struct Names<'a>(HashMap<u32, Term<'a>>);
+
+impl<'a> Names<'a> {
+    fn term(&mut self, env: Env<'a>, table: &Table, number: u32) -> Term<'a> {
+        match number {
+            NONE => atoms::nil().encode(env),
+            _ => *self
+                .0
+                .entry(number)
+                .or_insert_with(|| binary(env, &table.dictionary.names[number as usize])),
+        }
+    }
+}
+
+/// Tuples of tag values, by their numbers.
+#[derive(Default)]
+struct Sets<'a> {
+    names: Names<'a>,
+    known: HashMap<Vec<u32>, Term<'a>>,
+}
+
+impl<'a> Sets<'a> {
+    fn term(&mut self, env: Env<'a>, buffer: &Buffer, set: &[u32], wait: bool) -> Done<Term<'a>> {
+        if let Some(&tags) = self.known.get(set) {
+            return Ok(tags);
+        }
+        let names = &mut self.names;
+        let terms: Vec<Term> = buffer.with_table(wait, |table| {
+            let term = |&number: &u32| names.term(env, table, number);
+            set.iter().map(term).collect()
+        })?;
+        let tags = make_tuple(env, &terms);
+        self.known.insert(set.to_vec(), tags);
+        Ok(tags)
+    }
+}
+
+/// Where to go on, for Elixir.
+fn next<'a>(env: Env<'a>, place: Option<(i64, i64)>) -> Term<'a> {
+    match place {
+        Some(place) => place.encode(env),
+        None => atoms::done().encode(env),
+    }
+}
+
+fn rows<'a>(
+    env: Env<'a>,
+    buffer: &Buffer,
+    query: Query,
+    wanted: Vec<(usize, Binary)>,
+    place: (i64, i64),
+    wait: bool,
+) -> Done<Term<'a>> {
+    let mut found: Vec<Term> = Vec::new();
+    let mut sets = Sets::default();
+    let mut set: Vec<u32> = Vec::new();
+    let mut values: Vec<Term> = Vec::new();
+
+    let place = walk(buffer, query, &wanted, place, wait, |bucket, picked| {
+        for &at in picked {
+            let at = at as usize;
+            set.clear();
+            set.extend(bucket.tags.iter().map(|column| column[at]));
+            let tags = sets.term(env, buffer, &set, wait)?;
+            values.clear();
+            values.extend(bucket.fields.iter().map(|field| field.term(env, at)));
+            let key = (bucket.times[at], bucket.seqs[at]).encode(env);
+            found.push(make_tuple(env, &[key, tags, make_tuple(env, &values)]));
+        }
+        Ok(())
+    })?;
+    Ok((found, next(env, place)).encode(env))
 }
 
 /// A buffer that lasts until `buffer_delete`, or until the end of the process that calls this.

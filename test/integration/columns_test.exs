@@ -212,4 +212,33 @@ defmodule TempoDB.ColumnsTest do
 
     :ok = TempoDB.close(db)
   end
+
+  test "the limit of bytes is the same in memory and in files, to the last one", %{tmp_dir: dir} do
+    entries =
+      for n <- 1..1_500 do
+        fields = %{n: n, s: String.duplicate("é", rem(n, 5)), x: 1.5}
+        {"m", fields, tags: %{host: "host-#{rem(n, 3)}"}, timestamp: n}
+      end
+
+    text = for {_, fields, _} <- entries, do: 6 + byte_size(fields.s)
+    bytes = 1_500 * TempoDB.Point.overhead(4) + Enum.sum(text)
+
+    for {name, limit} <- [enough: bytes, little: bytes - 1] do
+      {:ok, db} = TempoDB.open(Path.join(dir, "#{name}"), max_result_bytes: limit)
+      :ok = TempoDB.write_batch(db, entries)
+      in_memory = TempoDB.columns(db, "m")
+      :ok = TempoDB.flush(db)
+      assert TempoDB.columns(db, "m") == in_memory
+
+      if name == :enough do
+        assert {:ok, %{timestamps: times}} = in_memory
+        assert times == Enum.to_list(1..1_500)
+      else
+        assert {:error, {:result_too_large, %{option: :max_result_bytes, limit: ^limit}}} =
+                 in_memory
+      end
+
+      :ok = TempoDB.close(db)
+    end
+  end
 end

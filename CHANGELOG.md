@@ -11,7 +11,7 @@
   earlier than before.
 - **`:increase` without a rollup is three to five times as fast** for 10,000 points or more in files, alone or with
   `:count`. With few points for each window of a series, or with other aggregates beside it, it takes as long as before.
-- **Aggregates of points in memory are much faster**, except `:increase`: over 20 times where nothing was kept from an
+- **Aggregates of points in memory are much faster**: over 20 times where nothing was kept from an
   earlier query, and about twice for live charts with windows of one minute.
 - **Flushes of many points are faster**: 50,000 points with five fields took 57 ms in place of 245 ms. They also need far
   less memory of the VM.
@@ -19,6 +19,8 @@
   fields took 19 ms in place of 86 ms.
 - **`:increase` over points in memory is added up in the native library**: 13 ms in place of 304 ms for 120,000 points. Where
   files and memory share times, rows are still read.
+- **`columns/3` and downsampling are faster for points in memory**: `columns/3` took 84 ms in place of 372 ms for 120,000
+  points with five fields, and a chart of 12,000 points 4 ms in place of 21 ms.
 - `import/4` takes about two thirds of the time. The processes that read the file also prepare its points for the log,
   so other writes wait less for an import.
 

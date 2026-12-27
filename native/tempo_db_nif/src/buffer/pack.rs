@@ -38,14 +38,14 @@ enum Data {
     Text(Text),
 }
 
-struct Column {
+pub(super) struct Column {
     data: Data,
     /// A byte for each row, which is 0 for nil.
     valid: Vec<u8>,
 }
 
 impl Column {
-    fn new(text: bool) -> Self {
+    pub(super) fn new(text: bool) -> Self {
         let data = if text {
             Data::Text(Text::new())
         } else {
@@ -58,7 +58,7 @@ impl Column {
     }
 
     /// Adds some rows of a bucket. It has no such field if the field is newer.
-    fn extend(&mut self, field: Option<&Field>, kind: Type, rows: &[u32]) -> Done<()> {
+    pub(super) fn extend(&mut self, field: Option<&Field>, kind: Type, rows: &[u32]) -> Done<()> {
         let Some(field) = field else {
             self.valid.resize(self.valid.len() + rows.len(), 0);
             match &mut self.data {
@@ -86,6 +86,12 @@ impl Column {
             _ => return Err(Fail::Refused),
         }
         Ok(())
+    }
+
+    /// `{numbers, validity}` of a column without text.
+    pub(super) fn numbers<'a>(&self, env: Env<'a>) -> Term<'a> {
+        let (Data::Fixed(bytes) | Data::Text(Text { bytes, .. })) = &self.data;
+        (binary(env, bytes), binary(env, &self.valid)).encode(env)
     }
 
     /// `{data, offsets, validity}`, with nil for offsets that are not needed and if no value is nil.

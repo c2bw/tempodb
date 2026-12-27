@@ -99,6 +99,61 @@ defmodule TempoDB.Buffer do
     call(short?, :buffer_read_short, :buffer_read, [table, how, query.wanted, place])
   end
 
+  @doc """
+  As `read/3`, but returns `{count, times, seqs, tags, fields}` with a list for each column. The query also has `tags` and
+  `fields`, the places of the wanted ones.
+  """
+  def columns(table, query, place) do
+    columns = {query.tags, query.fields}
+    Native.buffer_columns(table, long(query), columns, query.wanted, place)
+  end
+
+  # Rows that go in front of lists at once.
+  @prepend 4_096
+
+  @doc "As `columns/3`, but returns only `{count, bytes}`, the latter of all strings in these columns."
+  def sizes(table, query, place) do
+    columns = {query.tags, query.fields}
+    Native.buffer_sizes(table, long(query), columns, query.wanted, place)
+  end
+
+  @doc """
+  Puts the rows of a query in front of `{times, tags, fields}`, which has a list for each column of the query: all rows up to
+  the place that `sizes/3` returned last, that one included.
+  """
+  def prepend(table, query, last, lists) do
+    query = %{query | order: if(query.order == :asc, do: :desc, else: :asc), count: @prepend}
+
+    place =
+      case {last, query.order} do
+        {:done, _} -> start(query)
+        {{time, seq}, :desc} -> {time, seq + 1}
+        {{time, seq}, :asc} -> {time, seq - 1}
+      end
+
+    prepend_from(table, long(query), {query.tags, query.fields}, query.wanted, place, lists)
+  end
+
+  defp prepend_from(_, _, _, _, :done, lists), do: lists
+
+  defp prepend_from(table, query, columns, wanted, place, lists) do
+    {lists, place} = Native.buffer_prepend(table, query, columns, wanted, place, lists)
+    prepend_from(table, query, columns, wanted, place, lists)
+  end
+
+  @doc """
+  As `columns/3`, but returns `{count, series, {times, seqs}, fields}` with packed numbers. `fields` of the query has the type
+  of each too, `{place, type}`, and each is returned as `{numbers, validity}`. `series` has the different tags of the rows, as
+  tuples in the order in which they come, but not more than two.
+  """
+  def packed(table, query, place) do
+    columns = {query.tags, query.fields}
+    Native.buffer_packed(table, long(query), columns, query.wanted, place)
+  end
+
+  defp long(%{id: id, from: from, to: to, last_seq: last_seq} = query),
+    do: {id, from, to, last_seq, query.order == :desc, query.count, @steps}
+
   def start(%{order: :asc, from: from}), do: {from, 0}
   def start(%{order: :desc, to: to}), do: {to, 0}
 

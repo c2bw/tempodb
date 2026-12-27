@@ -32,7 +32,8 @@ Measured against the last commit with ETS, on the same machine, in runs that alt
 - Results, errors, the log, the storage version and the public functions stay the same. So does the order in which
   floats are added, and with it the last digits of a sum.
 
-Not goals: increases and downsampling of points in memory in Rust, another format of the log, and new options.
+Not goals: another format of the log, and new options. Increases and downsampling of points in memory in Rust were
+none at first either, and came later, see [below](#after-the-steps).
 
 What would make it a failure even if it is fast: an acknowledged point that is lost, a query that sees part of a
 batch, or a reader that can hold up writes without a bound.
@@ -86,7 +87,7 @@ that changed on the way.
 | Function | In Rust |
 | --- | --- |
 | `read/3` | Rows from a place on, with a limit on rows, in both orders, with wanted tags |
-| `fold/8` | Stays for increases and all else that goes row by row, on top of `read/3` |
+| `fold/8` | Stays for all that goes row by row, on top of `read/3` |
 | new `sums/3` | Count, sum, min and max of several fields by window and group |
 | `span/4`, new `size/1` | The first and last time, and the number of rows |
 | `chunks/5` | For a flush: tables of Vortex from packed columns, with their sets of tag values, in the same chunks as now |
@@ -216,3 +217,24 @@ would save 20 µs at most, of a write that takes over 1 ms.
 
 The names and arguments of the native functions, the hash functions, how many rows a small call has, the size of the
 pieces under a lock, and whether small batches are also fitted in Rust, see the results of step 5.
+
+## After the steps
+
+A profile showed three more slow ways, which are in the library now. Times are for 120,000 points with five fields and two
+tags in memory, unless something else is said.
+
+| | Before | Now |
+| --- | --- | --- |
+| `:increase` by host in windows of five minutes | 304 ms | 13 ms |
+| `columns/3` | 372 ms | 84 ms |
+| Downsampling of one host, 12,000 points | 21 ms | 4 ms |
+
+- **Increases** (`increases/5`) follow the rows of one buffer in their order. They begin with what earlier files left, the
+  last values of each series and the window that goes on, and return the same for what comes next.
+- **`columns/3`** took most of its time for garbage, as each batch became lists that were copied into those of the result.
+  So it only counts rows and bytes at first (`sizes/3`), for the limits. Then `prepend/4` reads the rows backwards and puts
+  their values right in front of the lists of the result.
+- **Downsampling** gets packed numbers (`packed/3`), as from files.
+
+Where a buffer shares times with a file or another buffer, increases and columns still merge rows in Elixir. Queries that
+return points still make a struct for each, which is most of their time.

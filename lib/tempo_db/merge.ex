@@ -98,6 +98,74 @@ defmodule TempoDB.Merge do
     )
   end
 
+  @doc "As `columns/6` for one buffer, `{table, last_seq}`."
+  def memory_columns(snapshot, {table, _} = source, filter, view, order, limit) do
+    query = columns_query(snapshot, source, filter, view, order)
+    query = %{query | count: min(limit || @memory_rows, @memory_rows)}
+    next_columns(&Buffer.columns(table, query, &1), Buffer.start(query))
+  end
+
+  @doc """
+  As `memory_columns/6`, but only counts. Returns `{:ok, {count, bytes, {table, query, last}}, next}`, where the last is for
+  `TempoDB.Buffer.prepend/4`. Each stands for all rows of the buffer up to there.
+  """
+  def memory_sizes(snapshot, {table, _} = source, filter, view, order, limit) do
+    query = columns_query(snapshot, source, filter, view, order)
+    next_sizes(table, query, Buffer.start(query), limit)
+  end
+
+  defp next_sizes(_, _, :done, _), do: :done
+
+  defp next_sizes(table, query, place, left) do
+    query = if left, do: %{query | count: min(left, @memory_rows)}, else: query
+
+    case Buffer.sizes(table, query, place) do
+      {{0, _}, next} ->
+        next_sizes(table, query, next, left)
+
+      {{count, bytes}, next} ->
+        more = fn -> next_sizes(table, query, next, left && left - count) end
+        {:ok, {count, bytes, {table, query, next}}, more}
+    end
+  rescue
+    # The table goes when the instance stops.
+    ArgumentError -> {:error, :closed}
+  end
+
+  # The places of all columns of the view too.
+  defp columns_query(snapshot, {_, last_seq}, filter, view, order) do
+    places = &Enum.map(&1, fn {_, place} -> place end)
+
+    snapshot
+    |> memory_query(filter, view, order, last_seq)
+    |> Map.merge(%{tags: places.(view.tags), fields: places.(view.fields)})
+  end
+
+  defp next_columns(_, :done), do: :done
+
+  defp next_columns(read, place) do
+    case read.(place) do
+      {{0, _, _, _, _}, next} -> next_columns(read, next)
+      {columns, next} -> {:ok, columns, fn -> next_columns(read, next) end}
+    end
+  rescue
+    # The table goes when the instance stops.
+    ArgumentError -> {:error, :closed}
+  end
+
+  @doc "What `TempoDB.Buffer.read/3` needs for a filter. It leaves out no early sequences."
+  def memory_query(snapshot, filter, view, order, last_seq) do
+    %{
+      id: snapshot.schema.id,
+      order: order,
+      from: filter.from,
+      to: filter.to,
+      last_seq: last_seq,
+      wanted: Enum.map(filter.tags, fn {name, value} -> {view.tag_at[name], value} end),
+      count: @memory_rows
+    }
+  end
+
   @doc "Returns `{:ok, rows, merge}` with the next rows, `:done`, or an error."
   def next(%{pending: [{time, files, open} | pending]} = m) do
     if :gb_trees.is_empty(m.heap) or time <= elem(smallest(m.heap), 0) do
@@ -192,15 +260,8 @@ defmodule TempoDB.Merge do
   defp read_table(read, {table, last_seq}) do
     %{filter: filter, view: view} = read
 
-    query = %{
-      id: read.snapshot.schema.id,
-      order: read.order,
-      from: filter.from,
-      to: filter.to,
-      last_seq: last_seq,
-      wanted: Enum.map(filter.tags, fn {name, value} -> {view.tag_at[name], value} end),
-      count: min(read.give, @memory_rows)
-    }
+    query = memory_query(read.snapshot, filter, view, read.order, last_seq)
+    query = %{query | count: min(read.give, @memory_rows)}
 
     read_table(read, table, query, Buffer.start(query))
   end

@@ -166,6 +166,100 @@ defmodule TempoDB.BufferTest do
     end
   end
 
+  # The batches of a query, whose places go from the start to the end.
+  defp batches_of(read, place) do
+    Stream.unfold(place, fn
+      :done -> nil
+      place -> read.(place)
+    end)
+  end
+
+  # Rows as columns, as lists and packed, against rows that have only the columns of their bucket.
+  defp same_columns!(table, query, rows) do
+    at = &if(&2 < tuple_size(&1), do: elem(&1, &2))
+    column = fn part, place -> Enum.map(rows, &at.(elem(&1, part), place)) end
+    {times, seqs} = rows |> Enum.map(&elem(&1, 0)) |> Enum.unzip()
+    start = Buffer.start(query)
+
+    batches = batches_of(&Buffer.columns(table, query, &1), start) |> Enum.to_list()
+
+    for {count, times, seqs, tags, fields} <- batches do
+      assert count <= query.count
+      for column <- [times, seqs | tags ++ fields], do: assert(length(column) == count)
+      assert {length(tags), length(fields)} == {length(query.tags), length(query.fields)}
+    end
+
+    all = fn get -> Enum.flat_map(batches, get) end
+    assert {all.(&elem(&1, 1)), all.(&elem(&1, 2))} == {times, seqs}
+
+    for {part, places} <- [{1, query.tags}, {2, query.fields}],
+        {place, n} <- Enum.with_index(places) do
+      assert exact(all.(&Enum.at(elem(&1, part + 2), n))) == exact(column.(part, place))
+    end
+
+    # Counted first, then in front of what is there, up to any place.
+    {sizes, _} =
+      batches_of(
+        fn place ->
+          {sizes, next} = Buffer.sizes(table, query, place)
+          {{sizes, next}, next}
+        end,
+        start
+      )
+      |> Enum.map_reduce({0, 0}, fn {{count, bytes}, next}, {rows, sum} ->
+        {{rows + count, sum + bytes, next}, {rows + count, sum + bytes}}
+      end)
+
+    for {count, bytes, next} <- Enum.uniq([hd(sizes), List.last(sizes)]) do
+      some = Enum.take(rows, count)
+
+      columns =
+        for {part, places} <- [{1, query.tags}, {2, query.fields}] do
+          for place <- places, do: for(row <- some, do: at.(elem(row, part), place))
+        end
+
+      texts = for column <- Enum.concat(columns), v <- column, is_binary(v), do: byte_size(v)
+      assert bytes == Enum.sum(texts)
+      old = &Enum.map(&1, fn _ -> [:old] end)
+      lists = {[:old], old.(query.tags), old.(query.fields)}
+      [tags, fields] = for part <- columns, do: Enum.map(part, &(&1 ++ [:old]))
+      wanted = {Enum.take(times, count) ++ [:old], tags, fields}
+      assert exact(Buffer.prepend(table, query, next, lists)) == exact(wanted)
+    end
+
+    types = Enum.map(@fields, &elem(&1, 1))
+    numbers = for place <- query.fields, place in [0, 1, 4], do: {place, Enum.at(types, place)}
+    # The other measurement has an integer first.
+    numbers = if query.id == 9, do: [], else: numbers
+    query = %{query | fields: numbers}
+    batches = batches_of(&Buffer.packed(table, query, &1), start) |> Enum.to_list()
+    all = fn get -> batches |> Enum.map(get) |> IO.iodata_to_binary() end
+    longs = &for(<<v::little-signed-64 <- &1>>, do: v)
+    assert longs.(all.(fn {_, _, {times, _}, _} -> times end)) == times
+    assert longs.(all.(fn {_, _, {_, seqs}, _} -> seqs end)) == seqs
+
+    for {{place, type}, n} <- Enum.with_index(numbers) do
+      values = column.(2, place)
+      valid = for v <- values, into: <<>>, do: if(v == nil, do: <<0>>, else: <<1>>)
+
+      packed =
+        for v <- values, into: <<>> do
+          if type == :int64, do: <<v || 0::little-signed-64>>, else: <<v || 0.0::float-little-64>>
+        end
+
+      assert all.(fn {_, _, _, fields} -> fields |> Enum.at(n) |> elem(1) end) == valid
+      assert all.(fn {_, _, _, fields} -> fields |> Enum.at(n) |> elem(0) end) == packed
+    end
+
+    sets = for {_, tags, _} <- rows, do: query.tags |> Enum.map(&at.(tags, &1)) |> List.to_tuple()
+
+    Enum.reduce(batches, sets, fn {count, series, _, _}, sets ->
+      {these, sets} = Enum.split(sets, count)
+      assert series == these |> Enum.uniq() |> Enum.take(2)
+      sets
+    end)
+  end
+
   property "queries and folds see the same rows in the same order" do
     check all(
             batches <- batches(),
@@ -180,7 +274,12 @@ defmodule TempoDB.BufferTest do
                   # From one row to more than there are, on both kinds of schedulers.
                   count: member_of([1, 3, 100, 101, 1000]),
                   wanted:
-                    member_of([[], [{0, "x"}], [{0, "y"}, {1, "é"}], [{2, ""}], [{0, "none"}]])
+                    member_of([[], [{0, "x"}], [{0, "y"}, {1, "é"}], [{2, ""}], [{0, "none"}]]),
+                  view:
+                    fixed_map(%{
+                      tags: member_of([[], [0], [0, 1, 2], [2, 0]]),
+                      fields: member_of([[], [1], [0, 1, 2, 3, 4], [4, 2, 0]])
+                    })
                 }),
                 length: 12
               ),
@@ -200,6 +299,7 @@ defmodule TempoDB.BufferTest do
         assert start == EtsBuffer.start(query)
         wanted = read_all(EtsBuffer, ets.table, query, start)
         same!(read_all(Buffer, native.table, query, start), wanted)
+        same_columns!(native.table, Map.merge(query, ask.view), wanted)
 
         %{id: id, from: from, to: to, last_seq: last_seq} = query
 

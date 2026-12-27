@@ -367,4 +367,24 @@ defmodule TempoDB.DownsampleTest do
 
   def pass_on(_, measurements, about, {pid, path}),
     do: if(about.path == path, do: send(pid, {:query, measurements, about}))
+
+  test "the limit of bytes is the same in memory and in files, to the last point", %{tmp_dir: dir} do
+    chart = [select: [:x], downsample: :minmax_lttb, resolution: {:points, 100}]
+    entries = for n <- 1..1_500, do: {"m", %{x: rem(n * 7, 11) / 1}, timestamp: n}
+
+    # A time, a sequence, a number and whether it is there.
+    for {name, limit} <- [enough: 1_500 * 25, little: 1_500 * 25 - 1] do
+      db = open(Path.join(dir, "#{name}"), max_result_bytes: limit)
+      :ok = TempoDB.write_batch(db, entries)
+      in_memory = TempoDB.query(db, "m", chart)
+      :ok = TempoDB.flush(db)
+      assert TempoDB.query(db, "m", chart) == in_memory
+
+      if name == :enough,
+        do: assert({:ok, _} = in_memory),
+        else: assert({:error, {:result_too_large, %{limit: ^limit}}} = in_memory)
+
+      :ok = TempoDB.close(db)
+    end
+  end
 end

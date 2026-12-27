@@ -1,7 +1,10 @@
 defmodule TempoDB.Columns do
   @moduledoc false
   # Points as columns. A file whose times no other file or buffer shares is read as columns, which are
-  # what Vortex has. Where times overlap, rows are merged and then turned into columns.
+  # what Vortex has, and so is a buffer on its own. Where times overlap, rows are merged and then turned into columns.
+  #
+  # To make lists twice, for a batch and for the result, takes most of the time for points in memory, for the garbage. So
+  # `run/3` only counts them at first, for the limits. At the end they go right in front of the lists of the result.
 
   alias TempoDB.{Buffer, Merge, Plan, Point}
 
@@ -16,17 +19,23 @@ defmodule TempoDB.Columns do
       cond do
         count > options.max_result_points -> too_large(:max_result_points, options)
         bytes > options.max_result_bytes -> too_large(:max_result_bytes, options)
-        true -> {:ok, {[batch | batches], count, bytes}}
+        true -> {:ok, {add(batch, batches), count, bytes}}
       end
     end
 
     plan = Plan.after_floor(plan, snapshot.floor)
 
-    with {:ok, {batches, _, _}} <- fold(snapshot, plan, view, {[], 0, 0}, keep),
-         do: {:ok, result(batches, view)}
+    with {:ok, groups, filter} <- groups(snapshot, plan),
+         how = {plan, filter, view, keep, &Merge.memory_sizes/6},
+         {:ok, {_, {batches, _, _}}} <- read(groups, snapshot, how, {0, {[], 0, 0}}),
+         do: result(batches, view)
   end
 
-  @doc "Groups sources into non-overlapping chronological runs for `fold/5` and `Export.run/4`."
+  # What was counted of a buffer stands for all before it.
+  defp add({_, _, {table, _, _}} = more, [{_, _, {table, _, _}} | batches]), do: [more | batches]
+  defp add(batch, batches), do: [batch | batches]
+
+  @doc "Groups sources into non-overlapping chronological runs for `run/3` and `Export.run/4`."
   def groups(snapshot, plan) do
     filter = Plan.filter(plan)
     with {:ok, groups} <- groups(snapshot, filter, plan.order), do: {:ok, groups, filter}
@@ -39,28 +48,19 @@ defmodule TempoDB.Columns do
 
   @doc "Folds a single group of sources from `groups/2`."
   def fold_group(sources, snapshot, plan, filter, view, acc, fun) do
-    batch = open(sources, snapshot, {filter, view, plan.order, nil})
+    batch = open(sources, snapshot, {filter, view, plan.order, nil}, &Merge.memory_columns/6)
     with {:ok, {_, acc}} <- collect(batch, nil, fun, {0, acc}), do: {:ok, acc}
   end
 
-  @doc """
-  Gives the points of a plan, a batch `{count, times, seqs, tags, fields}` at a time, to a function that returns
-  `{:ok, acc}` or an error. The plan is one of `TempoDB.Plan.after_floor/2`.
-  """
-  def fold(snapshot, plan, view, acc, fun) do
-    with {:ok, groups, filter} <- groups(snapshot, plan),
-         {:ok, {_, acc}} <- read(groups, snapshot, {plan, filter, view, fun}, {0, acc}),
-         do: {:ok, acc}
-  end
-
   defp read([], _, _, done), do: {:ok, done}
-  defp read(_, _, {%{limit: count}, _, _, _}, {count, _} = done), do: {:ok, done}
+  defp read(_, _, {%{limit: count}, _, _, _, _}, {count, _} = done), do: {:ok, done}
 
-  defp read([sources | groups], snapshot, {plan, filter, view, fun} = how, {count, _} = done) do
+  defp read([sources | groups], snapshot, how, {count, _} = done) do
+    {plan, filter, view, keep, memory} = how
     left = plan.limit && plan.limit - count
-    batch = open(sources, snapshot, {filter, view, plan.order, left})
+    batch = open(sources, snapshot, {filter, view, plan.order, left}, memory)
 
-    with {:ok, done} <- collect(batch, plan.limit, fun, done),
+    with {:ok, done} <- collect(batch, plan.limit, keep, done),
          do: read(groups, snapshot, how, done)
   end
 
@@ -100,10 +100,18 @@ defmodule TempoDB.Columns do
     if order == :asc, do: Enum.reverse(groups), else: groups
   end
 
-  defp open([{:file, segment}], snapshot, {filter, view, order, limit}),
+  defp open([{:file, segment}], snapshot, {filter, view, order, limit}, _),
     do: Merge.columns(snapshot, segment, filter, view, order, limit)
 
-  defp open(sources, snapshot, {filter, view, order, limit}) do
+  defp open(
+         [{:memory, source}],
+         snapshot,
+         {%{after_seq: 0} = filter, view, order, limit},
+         memory
+       ),
+       do: memory.(snapshot, source, filter, view, order, limit)
+
+  defp open(sources, snapshot, {filter, view, order, limit}, _) do
     snapshot = %{snapshot | tables: for({:memory, table} <- sources, do: table)}
     segments = for {:file, segment} <- sources, do: segment
     snapshot |> Merge.new(segments, filter, view, order, limit) |> merged(view)
@@ -139,7 +147,7 @@ defmodule TempoDB.Columns do
     end
   end
 
-  defp take({count, _, _, _, _} = batch, most) when count <= most, do: batch
+  defp take(batch, most) when elem(batch, 0) <= most, do: batch
 
   defp take({_, times, seqs, tags, fields}, most) do
     take = &Enum.take(&1, most)
@@ -147,6 +155,9 @@ defmodule TempoDB.Columns do
   end
 
   # The same as `TempoDB.Schema.row_bytes/1` for each row.
+  defp bytes({count, bytes, _}, view),
+    do: count * Point.overhead(length(view.tags) + length(view.fields)) + bytes
+
   defp bytes({count, _, _, tags, fields}, view) do
     texts = for {column, :string} <- Enum.zip(fields, view.types), do: column
 
@@ -161,19 +172,23 @@ defmodule TempoDB.Columns do
     do: {:error, {:result_too_large, %{option: option, limit: Map.fetch!(options, option)}}}
 
   defp result(batches, view) do
-    named = fn columns, part ->
-      columns
-      |> Enum.with_index()
-      |> Map.new(fn {{name, _}, n} -> {name, join(batches, &Enum.at(elem(&1, part), n))} end)
-    end
+    empty = &Enum.map(&1, fn _ -> [] end)
+    # The last batch is the first of the list.
+    {times, tags, fields} =
+      Enum.reduce(batches, {[], empty.(view.tags), empty.(view.fields)}, &prepend/2)
 
-    %{
-      timestamps: join(batches, &elem(&1, 1)),
-      tags: named.(view.tags, 3),
-      fields: named.(view.fields, 4)
-    }
+    named = &(Enum.zip_with(&1, &2, fn {name, _}, column -> {name, column} end) |> Map.new())
+    tags = named.(view.tags, tags)
+    {:ok, %{timestamps: times, tags: tags, fields: named.(view.fields, fields)}}
+  rescue
+    # The tables go when the instance stops.
+    ArgumentError -> {:error, :closed}
   end
 
-  # The last batch is the first of the list.
-  defp join(batches, column), do: Enum.reduce(batches, [], &(column.(&1) ++ &2))
+  defp prepend({_, _, {table, query, last}}, lists), do: Buffer.prepend(table, query, last, lists)
+
+  defp prepend({_, times, _, tags, fields}, {all_times, all_tags, all_fields}) do
+    {times ++ all_times, Enum.zip_with(tags, all_tags, &++/2),
+     Enum.zip_with(fields, all_fields, &++/2)}
+  end
 end

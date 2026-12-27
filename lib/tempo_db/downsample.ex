@@ -10,7 +10,7 @@ defmodule TempoDB.Downsample do
   # sequence. Mostly the parts follow each other and are joined. Otherwise they are sorted as a whole.
 
   alias Downsampler.Binary
-  alias TempoDB.{Merge, Plan, Point, Snapshot}
+  alias TempoDB.{Buffer, Merge, Plan, Point, Snapshot}
   alias TempoDB.Storage.Vortex, as: Adapter
 
   @doc "Returns `{:ok, segments}`, a list of points for each stretch without a gap, or an error."
@@ -123,46 +123,40 @@ defmodule TempoDB.Downsample do
     end
   end
 
-  defp read_memory(snapshot, filter, view, max_rows),
-    do: snapshot |> Merge.new([], filter, view) |> pack_memory(view, max_rows, [])
+  # Buffers can share times. Then their parts are sorted later, as those of files.
+  defp read_memory(snapshot, filter, view, max_rows) do
+    fields = Enum.zip_with(view.fields, view.types, fn {_, place}, type -> {place, type} end)
+    columns = %{tags: Enum.map(view.tags, &elem(&1, 1)), fields: fields}
 
-  defp pack_memory(merge, view, left, parts) do
-    case Merge.next(merge) do
-      {:ok, rows, merge} ->
-        count = length(rows)
+    Enum.reduce_while(snapshot.tables, {:ok, []}, fn {table, last_seq}, {:ok, parts} ->
+      query = snapshot |> Merge.memory_query(filter, view, :asc, last_seq) |> Map.merge(columns)
+      left = max_rows - rows(parts)
 
-        if count > left,
-          do: :too_many,
-          else: pack_memory(merge, view, left - count, [pack(rows, count, view) | parts])
+      case pack_memory(table, query, Buffer.start(query), left, parts) do
+        {:ok, parts} -> {:cont, {:ok, parts}}
+        :too_many -> {:halt, :too_many}
+      end
+    end)
+  rescue
+    # The table goes when the instance stops.
+    ArgumentError -> {:error, :closed}
+  end
 
-      :done ->
-        {:ok, parts}
+  defp pack_memory(_, _, :done, _, parts), do: {:ok, parts}
 
-      error ->
-        error
+  defp pack_memory(table, query, place, left, parts) do
+    case Buffer.packed(table, query, place) do
+      {{0, _, _, _}, next} ->
+        pack_memory(table, query, next, left, parts)
+
+      {{rows, _, _, _}, _} when rows > left ->
+        :too_many
+
+      {{rows, series, {times, seqs}, fields}, next} ->
+        part = {rows, series, [times, seqs | fields]}
+        pack_memory(table, query, next, left - rows, [part | parts])
     end
   end
-
-  defp pack(rows, count, view) do
-    times = for {{time, _}, _, _} <- rows, into: <<>>, do: <<time::little-signed-64>>
-    seqs = for {{_, seq}, _, _} <- rows, into: <<>>, do: <<seq::little-signed-64>>
-    series = rows |> Enum.map(&elem(&1, 1)) |> Enum.dedup()
-
-    fields =
-      for {type, at} <- Enum.with_index(view.types) do
-        values = for {_, _, fields} <- rows, do: elem(fields, at)
-        valid = for value <- values, into: <<>>, do: if(value == nil, do: <<0>>, else: <<1>>)
-        {pack(values, type), valid}
-      end
-
-    {count, series, [times, seqs | fields]}
-  end
-
-  defp pack(values, :float64),
-    do: for(value <- values, into: <<>>, do: <<value || 0.0::float-little-64>>)
-
-  defp pack(values, :int64),
-    do: for(value <- values, into: <<>>, do: <<value || 0::little-signed-64>>)
 
   defp same_series([tags | series], nil, view), do: same_series(series, tags, view)
   defp same_series([tags | series], tags, view), do: same_series(series, tags, view)
