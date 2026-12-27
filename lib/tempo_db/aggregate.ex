@@ -4,11 +4,20 @@ defmodule TempoDB.Aggregate do
   # here, and the parts are added up. A part is, for each field, the map
   # `%{count, sum, min, max, increase}` with the entries that are wanted.
 
-  alias TempoDB.{Buffer, Merge, Plan, Rollup, Snapshot}
+  alias TempoDB.{Buffer, Columns, Merge, Plan, Rollup, Snapshot}
   alias TempoDB.Storage.Vortex, as: Adapter
 
   # A part of a file that is read on its own has about this many points or more.
   @part_rows 20_000
+  # From about so many points on, increases are followed within Vortex.
+  @follow_rows 10_000
+  # Each window of a series is a term then, so with fewer points in it than this, rows are as fast or faster.
+  @follow_each 4
+  # So many values a tag is taken to have, if the manifest does not have them because they are many.
+  @many_values 1_000
+  # Without an interval, they are followed in windows of this length.
+  @hour 3_600_000_000
+  @minute 60_000_000
 
   @doc "Returns `{:ok, rows}` with the public rows of a plan, or an error."
   def run(snapshot, plan, view) do
@@ -40,9 +49,7 @@ defmodule TempoDB.Aggregate do
         rollup = Rollup.choose(snapshot.rollups, plan, view)
 
         with :unknown <- increases(snapshot, rollup, plan, view, stats, max, visible) do
-          snapshot
-          |> Merge.new(snapshot.segments, visible, view)
-          |> fold_merge(%{}, fold(plan, view, stats, max))
+          add_points(snapshot, visible, plan, view, stats, max, %{})
         end
 
       rollup = Rollup.choose(snapshot.rollups, plan, view) ->
@@ -66,8 +73,7 @@ defmodule TempoDB.Aggregate do
     high = Rollup.round_down(plan.to, window)
     summed = min(high, Rollup.round_down(first_newer(snapshot, rollup, index, low, high), window))
 
-    points = &Merge.new(snapshot, snapshot.segments, Map.merge(visible, &1), view)
-    fold = fold(plan, view, stats, max)
+    points = &add_points(snapshot, Map.merge(visible, &1), plan, view, stats, max, &2)
 
     tables =
       index
@@ -79,14 +85,13 @@ defmodule TempoDB.Aggregate do
     rows = Plan.view(Rollup.schema(snapshot.schema), Enum.map(view.tags, &elem(&1, 0)), names)
     filter = %{visible | from: low, to: summed}
 
-    with {:ok, parts} <- fold_merge(points.(%{to: min(visible.to, low)}), %{}, fold),
+    with {:ok, parts} <- points.(%{to: min(visible.to, low)}, %{}),
          {:ok, parts} <-
            %{snapshot | tables: []}
            |> Merge.new(tables, filter, rows)
            |> fold_merge(parts, fold_summed(plan, view, stats, max)),
-         {:ok, parts} <- fold_merge(points.(%{from: summed, to: high}), parts, fold),
-         {:ok, parts} <-
-           fold_merge(points.(%{from: Kernel.max(visible.from, high)}), parts, fold) do
+         {:ok, parts} <- points.(%{from: summed, to: high}, parts),
+         {:ok, parts} <- points.(%{from: Kernel.max(visible.from, high)}, parts) do
       Snapshot.note(snapshot, :rollup, window)
       {:ok, parts}
     end
@@ -95,6 +100,97 @@ defmodule TempoDB.Aggregate do
     ArgumentError -> {:error, :closed}
   catch
     :unknown -> :unknown
+  end
+
+  # Adds the points of a filter in their order. Parts have the last values of each series, so this can go on from any others
+  # that end before. Files and memory that share no times are added one after the other. Vortex follows the points
+  # of files if they are many, and all else goes row by row.
+  defp add_points(snapshot, filter, plan, view, stats, max, parts) do
+    with {:ok, groups} <- Columns.groups(snapshot, filter, :asc) do
+      Enum.reduce_while(groups, {:ok, parts}, fn sources, {:ok, parts} ->
+        segments = for {:file, segment} <- sources, do: segment
+
+        result =
+          if followed?(snapshot, sources, segments, filter, plan, stats) do
+            add_followed(snapshot, segments, filter, plan, view, stats, max, parts)
+          else
+            %{snapshot | tables: for({:memory, table} <- sources, do: table)}
+            |> Merge.new(segments, filter, view)
+            |> fold_merge(parts, fold(plan, view, stats, max))
+          end
+
+        if match?({:ok, _}, result), do: {:cont, result}, else: {:halt, result}
+      end)
+    end
+  end
+
+  # Other sums would need the points a second time. Too many files are an error of the merge.
+  defp followed?(snapshot, sources, segments, filter, plan, stats) do
+    if stats -- [:count, :increase] == [] and length(segments) == length(sources) and
+         length(segments) <= snapshot.options.max_open_segments do
+      rows =
+        segments |> Enum.map(&Rollup.rows_between(&1, filter.from, filter.to)) |> Enum.sum()
+
+      from = max(filter.from, segments |> Enum.map(& &1.min_ts) |> Enum.min())
+      to = min(filter.to, (segments |> Enum.map(& &1.max_ts) |> Enum.max()) + 1)
+      windows = div(to - from, plan.interval || @hour) + 1
+      series = segments |> Enum.map(&series/1) |> Enum.max()
+      rows >= @follow_rows and rows >= @follow_each * windows * series
+    else
+      false
+    end
+  end
+
+  # At least so many series are in a file. A wanted tag leaves out as many of the points as of the series.
+  defp series(%{tag_sets: sets}),
+    do: sets |> Enum.map(&if(&1, do: length(&1), else: @many_values)) |> Enum.max(fn -> 1 end)
+
+  # In another process, whose end frees the native memory of the points. The caller may live long after this.
+  defp add_followed(snapshot, segments, filter, plan, view, stats, max, parts) do
+    names = Enum.map(view.fields, &elem(&1, 0))
+
+    how = %{
+      schema: %{
+        snapshot.schema
+        | tags: Enum.map(view.tags, &elem(&1, 0)),
+          fields: Enum.zip(names, view.types)
+      },
+      window: plan.interval || @hour,
+      tags: filter.tags,
+      after_seq: filter.after_seq
+    }
+
+    snapshot = %{snapshot | tables: []}
+
+    {result, counters} =
+      fn ->
+        Snapshot.apart(snapshot, fn ->
+          try do
+            {:ok, Rollup.follow(snapshot, segments, how, filter.from, filter.to)}
+          catch
+            {:rollup, error} -> error
+            {:merge, error} -> error
+          end
+        end)
+      end
+      |> Task.async()
+      |> Task.await(:infinity)
+
+    Snapshot.add_counters(snapshot, counters)
+
+    with {:ok, found} <- result do
+      add = add_summed(plan, view, stats, max)
+
+      {:ok,
+       found
+       |> Enum.sort_by(fn {{window, _}, _} -> window end)
+       |> Enum.reduce(parts, fn {{window, tags}, {_, _, ends}}, parts ->
+         fields =
+           for {count, first, last, rise} <- ends, do: [count, nil, nil, nil, first, last, rise]
+
+         add.(window, tags, fields, parts)
+       end)}
+    end
   end
 
   # The time of the first point between two that a rollup does not have, or of an older one in its file.
@@ -115,33 +211,42 @@ defmodule TempoDB.Aggregate do
 
   # As `fold/4`, for rows of a rollup.
   defp fold_summed(plan, view, stats, max) do
+    add = add_summed(plan, view, stats, max)
+
+    fn rows, parts ->
+      Enum.reduce(rows, parts, fn {{time, _}, tags, columns}, parts ->
+        add.(time, tags, columns |> Tuple.to_list() |> Enum.chunk_every(7), parts)
+      end)
+    end
+  end
+
+  # Returns a function that adds what is known of a window of one series, `[count, sum, min, max, first, last, rise]` for
+  # each field.
+  defp add_summed(plan, view, stats, max) do
     size = length(plan.group_by)
     nothing = Map.new(stats, &{&1, if(&1 == :count, do: 0)})
     none = Enum.map(view.fields, fn _ -> nothing end)
 
-    fn rows, parts ->
-      Enum.reduce(rows, parts, fn {{time, _}, tags, columns}, parts ->
-        window = if plan.interval, do: Rollup.round_down(time, plan.interval), else: 0
-        group = tags |> Tuple.to_list() |> Enum.take(size) |> List.to_tuple()
-        last = Map.get(parts, {:last, tags}) || Enum.map(view.fields, fn _ -> nil end)
-        fields = columns |> Tuple.to_list() |> Enum.chunk_every(7)
-        values = Enum.zip_with(fields, last, &summed(stats, &1, &2))
+    fn time, tags, fields, parts ->
+      window = if plan.interval, do: Rollup.round_down(time, plan.interval), else: 0
+      group = tags |> Tuple.to_list() |> Enum.take(size) |> List.to_tuple()
+      last = Map.get(parts, {:last, tags}) || Enum.map(view.fields, fn _ -> nil end)
+      values = Enum.zip_with(fields, last, &summed(stats, &1, &2))
 
-        lasts =
-          Enum.zip_with(fields, last, fn [_, _, _, _, _, new, _], old ->
-            if new == nil, do: old, else: new
-          end)
+      lasts =
+        Enum.zip_with(fields, last, fn [_, _, _, _, _, new, _], old ->
+          if new == nil, do: old, else: new
+        end)
 
-        parts = Map.put(parts, {:last, tags}, lasts)
+      parts = Map.put(parts, {:last, tags}, lasts)
 
-        case parts do
-          %{{^window, ^group} => old} ->
-            %{parts | {window, group} => Enum.zip_with(old, values, &merge/2)}
+      case parts do
+        %{{^window, ^group} => old} ->
+          %{parts | {window, group} => Enum.zip_with(old, values, &merge/2)}
 
-          _ ->
-            insert(parts, {window, group}, Enum.zip_with(none, values, &merge/2), 2 * max)
-        end
-      end)
+        _ ->
+          insert(parts, {window, group}, Enum.zip_with(none, values, &merge/2), 2 * max)
+      end
     end
   end
 
@@ -560,8 +665,8 @@ defmodule TempoDB.Aggregate do
     {:aggregate, error} -> {:error, error}
   end
 
-  # Adds the points in memory to parts. For aligned intervals (`rem(interval, 5 min) == 0`),
-  # quiescent 5-minute buckets and frozen buffers are memoized per bucket in the buffer's ETS cache,
+  # Adds the points in memory to parts. If each window has whole buckets of 5 minutes, or each bucket whole windows
+  # of a minute or more, quiescent 5-minute buckets and frozen buffers are memoized per bucket in the buffer's ETS cache,
   # avoiding re-scanning 25k-100k unchanged ETS rows on every live chart query.
   defp add_memory(snapshot, filter, plan, view, stats, max, parts) do
     interval = plan.interval
@@ -569,10 +674,15 @@ defmodule TempoDB.Aggregate do
     wanted = Enum.map(filter.tags, fn {name, value} -> {view.tag_at[name], value} end)
     caches = Map.get(snapshot, :caches, %{})
     bucket_us = Buffer.bucket_us()
-    memoize? = interval != nil and rem(interval, bucket_us) == 0
+    wide? = interval != nil and rem(interval, bucket_us) == 0
 
+    # What is kept for a bucket is small only if it has few windows.
+    memoize? =
+      wide? or (interval != nil and interval >= @minute and rem(bucket_us, interval) == 0)
+
+    # It takes a bucket as a part of one window.
     fast? =
-      interval != nil and stats == [:count, :sum] and length(columns) == 1 and
+      wide? and stats == [:count, :sum] and length(columns) == 1 and
         length(view.tags) <= 1
 
     if memoize? do

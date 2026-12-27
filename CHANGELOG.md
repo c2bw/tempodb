@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`:increase` without a rollup is three to five times as fast** for 10,000 points or more in files, alone or with
+  `:count`. With few points for each window of a series, or with other aggregates beside it, it takes as long as before.
+- Aggregates with windows of one minute, or of others that divide five minutes, keep what they summed up of points in
+  memory, as those of five minutes and more did. A live chart that asks again sums up only what changed.
+
 ## 0.1.1
 
 **Update from 0.1.0 because of the first fix.** Make a `TempoDB.backup/2` before: 0.1.0 cannot read rollups that this

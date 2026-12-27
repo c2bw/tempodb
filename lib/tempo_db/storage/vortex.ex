@@ -555,10 +555,11 @@ defmodule TempoDB.Storage.Vortex do
   end
 
   @doc """
-  All columns of a schema of the rows in a range of time, or of all with nil, as a table. Those that the
-  file does not have are nil. Returns `{:ok, table, rows, bytes}`, or `:too_large` for more than the limits.
+  All columns of a schema of the rows in a range of time, or of all with nil, as a table. With a range,
+  `tags` can have wanted values, as in a filter. Columns that the file does not have are nil. Returns
+  `{:ok, table, rows, bytes}`, or `:too_large` for more than the limits.
   """
-  def table(file, schema, range, max_rows, max_bytes) do
+  def table(file, schema, range, max_rows, max_bytes, tags \\ []) do
     names = MapSet.new(Vortex.schema(file), &elem(&1, 0))
 
     columns =
@@ -571,7 +572,7 @@ defmodule TempoDB.Storage.Vortex do
           file
 
         {from, to} ->
-          Vortex.filter(file, condition(%{from: from, to: to, tags: [], after_seq: 0}))
+          Vortex.filter(file, condition(%{from: from, to: to, tags: tags, after_seq: 0}))
       end
 
     options = [timeout: @timeout, max_rows: max_rows, max_bytes: max_bytes]

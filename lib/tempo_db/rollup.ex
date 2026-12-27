@@ -10,7 +10,7 @@ defmodule TempoDB.Rollup do
   #
   # The increase of a counter depends on the order of the points. For it a row has the first and the last value
   # of each field, how much it rose between them, and the time of the last point. Later points are added at the
-  # end. Windows in which a late point came are followed anew from the points, see `follow/7`.
+  # end. Windows in which a late point came are followed anew from the points, see `follow/5`.
   #
   # A refresh makes a table for each new day. Later the days of a month are combined, as long as that is
   # a small table, because a chart takes about as long for a day as for a month in one table.
@@ -529,7 +529,9 @@ defmodule TempoDB.Rollup do
   # if they are not known, because the table is from before there were increases and its points have expired.
   defp order(snapshot, rollup, old, raw, schema, fields, sums, from, to) do
     after_seq = if old, do: old.covered, else: 0
-    follow = &follow(snapshot, rollup.window, &1, schema, fields, &2, &3, &4)
+    narrow = %{schema | fields: Enum.filter(schema.fields, fn {name, _} -> name in fields end)}
+    how = %{schema: narrow, window: rollup.window, tags: []}
+    follow = &follow(snapshot, &1, Map.put(how, :after_seq, &2), &3, &4)
     newer = follow.(Enum.filter(raw, &(&1.max_seq > after_seq)), after_seq, from, to)
     known = if old, do: known(snapshot, old, schema, fields, from, to), else: %{}
 
@@ -596,7 +598,7 @@ defmodule TempoDB.Rollup do
     {n + m, first, new_last, Enum.reduce([between, more], rise, &Aggregate.add/2)}
   end
 
-  # What the table has already, as `follow/8` returns it.
+  # What the table has already, as `follow/5` returns it.
   defp known(snapshot, old, schema, fields, from, to) do
     whole = schema(schema)
     view = Plan.view(whole, schema.tags, ["last_us" | ordered(fields)])
@@ -618,67 +620,77 @@ defmodule TempoDB.Rollup do
     end)
   end
 
-  # Follows the points of some files from one to the next, in ranges that fit in memory.
-  defp follow(_, _, [], _, _, _, _, _), do: %{}
+  @doc """
+  Follows the points of some files from one to the next, in ranges that fit in memory. Returns what
+  `TempoDB.Storage.Vortex.follow/6` does, or throws `{:rollup, error}`.
 
-  defp follow(snapshot, window, raw, schema, fields, after_seq, from, to) do
-    raw = Enum.filter(raw, &(&1.max_ts >= from and &1.min_ts < to))
+  `how` has the `schema` with the wanted columns, the `window`, the `tags` that points must have, as in a filter, and
+  `after_seq`. The range may begin and end within a window.
+  """
+  def follow(_, [], _, _, _), do: %{}
 
-    if raw == [] do
+  def follow(snapshot, segments, %{window: window} = how, from, to) do
+    segments = Enum.filter(segments, &(&1.max_ts >= from and &1.min_ts < to))
+
+    if segments == [] do
       %{}
     else
-      from = max(from, round_down(raw |> Enum.map(& &1.min_ts) |> Enum.min(), window))
-      to = min(to, round_down(raw |> Enum.map(& &1.max_ts) |> Enum.max(), window) + window)
-
-      rows =
-        raw
-        |> Enum.map(
-          &div(
-            &1.rows * (min(to, &1.max_ts + 1) - max(from, &1.min_ts)),
-            &1.max_ts + 1 - &1.min_ts
-          )
-        )
-        |> Enum.sum()
-
-      narrow = %{schema | fields: Enum.filter(schema.fields, fn {name, _} -> name in fields end)}
+      from = max(from, round_down(segments |> Enum.map(& &1.min_ts) |> Enum.min(), window))
+      to = min(to, round_down(segments |> Enum.map(& &1.max_ts) |> Enum.max(), window) + window)
+      rows = segments |> Enum.map(&rows_between(&1, from, to)) |> Enum.sum()
 
       files =
-        for segment <- raw do
+        for segment <- segments do
           case Snapshot.open(snapshot, segment) do
-            {:ok, file} -> file
-            error -> throw({:rollup, error})
+            {:ok, file} -> {segment, file}
+            error -> throw({:rollup, Snapshot.in_segment(error, snapshot, segment)})
           end
         end
 
       try do
-        windows = div(to - from, window)
+        {first, windows} = windows(from, to, window)
         parts = min(windows, div(rows, @follow_rows) + 1)
-        cuts = for n <- 0..parts, do: from + div(windows * n, parts) * window
+        cuts = for n <- 1..(parts - 1)//1, do: first + div(windows * n, parts) * window
 
-        cuts
-        |> Enum.zip(tl(cuts))
+        [from | cuts]
+        |> Enum.zip(cuts ++ [to])
         |> Enum.reduce(%{}, fn {from, to}, found ->
-          Map.merge(found, follow_part(snapshot, files, raw, narrow, window, after_seq, from, to))
+          # The tables of the part before are small terms that hold much native memory.
+          if found != %{}, do: :erlang.garbage_collect()
+          Map.merge(found, follow_part(snapshot, files, how, from, to))
         end)
       after
-        Enum.each(files, &Snapshot.close(snapshot, &1))
+        Enum.each(files, fn {_, file} -> Snapshot.close(snapshot, file) end)
       end
     end
   end
 
-  defp follow_part(snapshot, files, raw, schema, window, after_seq, from, to) do
-    # The tables of the part before are small terms that hold much native memory.
-    :erlang.garbage_collect()
-    fields = Enum.map(schema.fields, &elem(&1, 0))
+  @doc "About how many points of a file are in a range that it reaches into, as if they were spread evenly."
+  def rows_between(segment, from, to) do
+    div(
+      segment.rows * (min(to, segment.max_ts + 1) - max(from, segment.min_ts)),
+      segment.max_ts + 1 - segment.min_ts
+    )
+  end
+
+  # The start of the first window of a range, and how many there are.
+  defp windows(from, to, window) do
+    first = round_down(from, window)
+    {first, div(round_up(to, window) - first, window)}
+  end
+
+  defp follow_part(snapshot, files, how, from, to) do
+    %{schema: schema, window: window, after_seq: after_seq} = how
+    {first, windows} = windows(from, to, window)
 
     tables =
-      Enum.reduce_while(files, {[], 2 * @follow_rows, @follow_bytes}, fn file,
+      Enum.reduce_while(files, {[], 2 * @follow_rows, @follow_bytes}, fn {segment, file},
                                                                          {tables, rows, bytes} ->
-        case Adapter.table(file, schema, {from, to}, rows, bytes) do
+        case Adapter.table(file, schema, {from, to}, rows, bytes, how.tags) do
           {:ok, _, 0, _} -> {:cont, {tables, rows, bytes}}
           {:ok, table, count, size} -> {:cont, {[table | tables], rows - count, bytes - size}}
           :too_large -> {:halt, :too_large}
-          error -> throw({:rollup, error})
+          error -> throw({:rollup, Snapshot.in_segment(error, snapshot, segment)})
         end
       end)
 
@@ -686,25 +698,27 @@ defmodule TempoDB.Rollup do
       {[], _, _} ->
         %{}
 
-      :too_large when to - from > window ->
-        middle = from + div(div(to - from, window), 2) * window
-
-        Map.merge(
-          follow_part(snapshot, files, raw, schema, window, after_seq, from, middle),
-          follow_part(snapshot, files, raw, schema, window, after_seq, middle, to)
-        )
+      :too_large when windows > 1 ->
+        middle = first + div(windows, 2) * window
+        found = follow_part(snapshot, files, how, from, middle)
+        :erlang.garbage_collect()
+        Map.merge(found, follow_part(snapshot, files, how, middle, to))
 
       :too_large ->
-        by_rows(snapshot, raw, schema, window, after_seq, from, to)
+        by_rows(snapshot, segments(files), schema, window, after_seq, from, to, how.tags)
 
-      {tables, _, _} ->
-        case Adapter.follow(tables, schema.tags, fields, from, window, after_seq) do
+      {tables, left, _} ->
+        fields = Enum.map(schema.fields, &elem(&1, 0))
+
+        case Adapter.follow(tables, schema.tags, fields, first, window, after_seq) do
           {:ok, found} ->
+            Snapshot.count(snapshot, :batches_read, length(tables))
+            Snapshot.count(snapshot, :rows_read, 2 * @follow_rows - left)
             found
 
           # Differences of integers have no bound here, unlike those of Vortex.
           {:error, {:vortex, %{code: :overflow}}} ->
-            by_rows(snapshot, raw, schema, window, after_seq, from, to)
+            by_rows(snapshot, segments(files), schema, window, after_seq, from, to, how.tags)
 
           error ->
             throw({:rollup, error})
@@ -712,12 +726,14 @@ defmodule TempoDB.Rollup do
     end
   end
 
+  defp segments(files), do: Enum.map(files, &elem(&1, 0))
+
   @doc false
   # The same as `TempoDB.Storage.Vortex.follow/6`, one row after the other.
-  def by_rows(snapshot, raw, schema, window, after_seq, from, to) do
+  def by_rows(snapshot, raw, schema, window, after_seq, from, to, tags \\ []) do
     fields = Enum.map(schema.fields, &elem(&1, 0))
     full = Map.fetch!(snapshot.schemas, schema.version)
-    filter = %{from: from, to: to, tags: [], after_seq: after_seq}
+    filter = %{from: from, to: to, tags: tags, after_seq: after_seq}
 
     snapshot
     |> Merge.new(raw, filter, Plan.view(full, schema.tags, fields))

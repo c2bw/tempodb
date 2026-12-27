@@ -29,9 +29,12 @@ defmodule TempoDB.Columns do
   @doc "Groups sources into non-overlapping chronological runs for `fold/5` and `Export.run/4`."
   def groups(snapshot, plan) do
     filter = Plan.filter(plan)
+    with {:ok, groups} <- groups(snapshot, filter, plan.order), do: {:ok, groups, filter}
+  end
 
-    with {:ok, sources} <- sources(snapshot, filter),
-         do: {:ok, apart(sources, plan.order), filter}
+  @doc "The same for a filter. A source is `{:file, segment}` or `{:memory, table}`."
+  def groups(snapshot, filter, order) do
+    with {:ok, sources} <- sources(snapshot, filter), do: {:ok, apart(sources, order)}
   end
 
   @doc "Folds a single group of sources from `groups/2`."

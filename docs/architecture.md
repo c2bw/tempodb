@@ -116,6 +116,16 @@ first point in memory, as most live charts do. Otherwise it reads them as descri
 [small reads](#small-reads). With one reader that takes up to 1.8 times as long as going from row to row,
 and with four about a third of the time.
 
+Sums of points in memory are kept for each bucket of five minutes, until a point comes to it. That is for windows of
+whole buckets, and for those of a minute or more that divide a bucket.
+
+**Increases** depend on the order of the points, so files and memory that share no times are added up one after the
+other, with the last values of each series in between. For 10,000 points or more in files, Vortex sorts them by series
+and follows them, as for a rollup, in parts of up to a million points or 256 MiB. This is in a process of its own, whose
+end frees that memory. Every window of a series then becomes a term. So points go row by row if there are fewer than
+four for each, as far as the sets of tag values tell, and also if other aggregates are wanted beside `:count`. On one
+machine, 172,800 points in windows of five minutes took 92 ms in place of 329 ms.
+
 ## Downsampling
 
 A query with `:downsample` reads files as packed columns, several at once, and never makes rows of them.
