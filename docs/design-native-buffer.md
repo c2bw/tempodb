@@ -1,0 +1,166 @@
+# Design: points in memory, in the native library
+
+Draft of 2026-12-27, not approved yet. It replaces the ETS table of `TempoDB.Buffer` with columns in Rust. The library
+itself, its build and its release are in [design-native](design-native.md).
+
+## Why
+
+A written point is made into terms in the process of the caller, copied to the coordinator, and copied into ETS. For
+large batches that takes longer than the log with its `fsync`. A query then copies points out of ETS again to add them
+up. The log payload that the caller makes already has everything, in a form that Rust can read at once.
+
+A prototype measured this. Whole calls of `write_batch/3`, on ext4 with real `fsync`, medians of five runs:
+
+| Batch | ETS | Native |
+| --- | --- | --- |
+| 100 points, 1 field / 5 fields | 1.7 / 1.8 ms | 1.4 / 1.7 ms |
+| 1,000 points | 3.6 / 5.0 ms | 2.5 / 2.8 ms |
+| 10,000 points | 26 / 48 ms | 6.8 / 15.8 ms |
+| 1,000 points with 5 fields, 16 writers | 24 ms | 7.3 ms |
+
+The buffer alone, with 100,000 points: sums that are not kept 10 to 29 times faster, rows 3 to 5 times, a flush about
+4 times, decoding the log about 30 times, and 2.4 to 4 times less memory. The newest 10 rows took some microseconds
+longer. The prototype left out much of what follows, so the real gains will be smaller.
+
+## Goals
+
+Measured against the last commit with ETS, on the same machine, in runs that alternate:
+
+- `write_batch/3` with 10,000 points takes at most half the time, and with 100 points no longer than now.
+- Sums over points in memory that are not kept take at most a fifth of the time. A live chart that asks again, and
+  `latest/3`, take no longer than now.
+- Results, errors, the log, the storage version and the public functions stay the same. So does the order in which
+  floats are added, and with it the last digits of a sum.
+
+Not goals: increases and downsampling of points in memory in Rust, another format of the log, and new options.
+
+What would make it a failure even if it is fast: an acknowledged point that is lost, a query that sees part of a
+batch, or a reader that can hold up writes without a bound.
+
+## Decisions
+
+**The library is required.** Decided on 2026-12-27. Vortex is required too, and two buffers would have to be kept
+equal for ever. The ETS buffer moves to `test/support`, where it is the reference that the native one is compared with.
+
+- `TempoDB.open/2` returns `{:error, {:native_unavailable, %{library: :tempo_db, reason: _}}}` without the library.
+- Compiling does not need it. TempoDB refuses to run on macOS, but applications that are deployed on Linux are compiled
+  there. So a platform without a library gives a warning when it compiles, and the error when it opens.
+- Libraries are built for Linux only: x86-64 and arm64, glibc and musl. This drops the one for macOS of the first plan.
+- `config :tempo_db, native: false` and `TEMPO_DB_NATIVE` go away.
+
+**Approaches to the buffer:**
+
+| Approach | For | Against |
+| --- | --- | --- |
+| **Columns by bucket of 5 minutes**, filled from the payload (chosen) | Measured. Buckets are what queries already work with | Late points need an order of their own |
+| One sorted tree of rows in Rust | Always in order, as ETS is | Rows are far apart in memory, so sums stay slow |
+| ETS, with whole batches as binaries in it | No lock of ours, and safe by design | Each query decodes whole batches, and late points need a merge |
+
+## Design
+
+### What is in memory
+
+A buffer is one resource. It has the buckets by measurement and time, a dictionary of tag values, and the types of the
+columns. A bucket has columns for times, sequences, tags as numbers from the dictionary, and fields with their validity.
+Strings are in one block for each bucket.
+
+- **Rows are only added**, with rising sequences. As now, the highest sequence of a snapshot makes a view that does not
+  change, and the coordinator publishes that number only after the rows are in.
+- **Late points** go to the end of their bucket. It keeps the places of its rows by time, made by the first reader that
+  needs them and dropped when more rows come. Rows of one time stay in the order of their sequences.
+- **New columns.** A column that comes later begins at some row of a bucket, and rows before that have nil.
+
+### Writing
+
+There is one way in: a payload of the log with its first sequence. `Fit` and `write_columns/4` no longer make rows, and
+callers send only the payload, which the VM does not copy. The slower way for new columns encodes its rows first, as it
+does now, and adds that payload.
+
+Two rare cases need rows, and decode the payload in Elixir: the index of an expired point for its error, and a schema
+that changed on the way.
+
+### Reading
+
+`TempoDB.Buffer` keeps its functions and their meaning, so that `Merge`, `Columns` and `Snapshot` change little:
+
+| Function | In Rust |
+| --- | --- |
+| `read/3` | Rows from a place on, with a limit on rows, in both orders, with wanted tags |
+| `fold/8` | Stays for increases and all else that goes row by row, on top of `read/3` |
+| new `sums/3` | Count, sum, min and max of several fields by window and group |
+| `span/4`, new `size/1` | The first and last time, and the number of rows |
+| `chunks/5` | For a flush: tables of Vortex from packed columns, with their sets of tag values, in the same chunks as now |
+
+`sums/3` must give what Elixir gives:
+
+- Sums of integers are exact beyond 64 bits. They are added up in 128 bits.
+- A sum of floats beyond the largest one is `:infinity`, and stays so.
+- Of equal values min and max keep the first, so that `0.0` and `-0.0` stay as they are.
+- More groups than allowed stop it with the error of today, before all of them are made.
+
+Sums that are kept for each bucket exist because ETS was slow. They go away if a live chart is as fast without them,
+which is measured before they are removed.
+
+### Locks and schedulers
+
+The table has a lock for its buckets and dictionary, held for a lookup only. Each bucket has one, which a sum holds for
+that bucket. So a write can wait for one pass over one bucket. With eight constant readers the longest wait of the
+prototype was 8 ms, and 51 ms with ETS.
+
+- Large calls run on dirty CPU schedulers. Small ones run on normal schedulers, which must never wait for a lock:
+  they only try to take it, and go to a dirty one if they cannot.
+- Long calls take bounded pieces of a bucket, and let the lock go in between.
+- Dirty CPU schedulers can all be busy with other work of the application. Writes then wait, which ETS did not. This is
+  measured with all of them busy. If it is bad, writes of moderate size run on normal schedulers in pieces.
+
+### The end of a buffer
+
+A resource lives as long as anyone refers to it, but `:max_read_time` promises that a slow reader cannot keep memory.
+So `Buffer.delete/1` empties it. Whoever reads after that gets the error that a deleted ETS table gives now, which
+becomes `:snapshot_expired` or `:closed` as before.
+
+### Recovery
+
+Frames of the log go straight into the buffer. The payload has passed its checksum, and Rust still checks every length,
+type and string, as `Codec` does, and returns the same reasons. A bad frame never panics. The size of the points is
+counted on the way, for `:max_buffer_bytes`.
+
+### Limits on memory
+
+`:flush_bytes` and `:max_buffer_bytes` use an estimate that was measured for ETS. It stays, so that no instance flushes
+at other times after an update. The columns take less than that, and a test checks this also for strings that are
+all different.
+
+### Safety
+
+- No `unsafe` code: `unsafe_code = "forbid"`.
+- A panic becomes an exception of the caller. In the coordinator it ends the instance after the log was synced, and
+  the next start reads the points from the log. A lock that such a panic leaves behind gives an error, not old data.
+- Memory that cannot be had ends the VM, as it does for the VM's own.
+
+## Tests
+
+- Random operations against the ETS reference: inserts, late points, equal times, new columns, nils, strings, views of
+  older sequences, both orders, limits, wanted tags, and every sum with its special values.
+- Damaged payloads, cut and changed at random, give the errors of `Codec`, and never end the VM.
+- Readers and a writer at the same time see whole batches only.
+- A reader that keeps its snapshot too long gets its error, and the memory is given back.
+- The existing suite, with its 700 kills, and `scripts/consumer.sh`.
+
+## Plan
+
+Each step ends with the whole suite, and a commit.
+
+1. **The buffer in Rust** with the functions of `TempoDB.Buffer`, compared with ETS in the tests. Nothing uses it yet.
+2. **Writing and recovery** from payloads, and all reading, with sums still added up in Elixir. The switch from ETS.
+3. **`sums/3`**, and a decision on the sums that are kept.
+4. **Flushes** from packed columns.
+5. **Measurements** against the goals. If a goal is missed, the work stops here for a decision.
+6. **The release pipeline** of [design-native](design-native.md), for both functions.
+
+Until step 6 is done this branch needs Rust to compile, and nothing is released from it.
+
+## Left to the builder
+
+The names and arguments of the native functions, the hash functions, how many rows a small call has, the size of the
+pieces under a lock, and whether small batches are also fitted in Rust, which is measured in step 5.
