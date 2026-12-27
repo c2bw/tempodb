@@ -65,7 +65,7 @@ jobs:
           merge-multiple: true
       - run: mix local.hex --force && mix deps.get --check-locked
       - run: elixir scripts/checksums.exs archives
-      - run: mix hex.build --output package/tempo_db.tar && cp checksum-*.exs package
+      - run: mkdir package && mix hex.build --output package/tempo_db.tar && cp checksum-*.exs package
       - uses: actions/upload-artifact@v4
         with:
           name: archives
