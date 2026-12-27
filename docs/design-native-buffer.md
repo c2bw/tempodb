@@ -185,7 +185,34 @@ Each step ends with the whole suite, and a commit.
 
 Until step 6 is done this branch needs Rust to compile, and nothing is released from it.
 
+## Results of step 5
+
+Against `363e0e8`, the last commit with ETS, which already fits large batches in Rust. Medians of five alternating runs
+on ext4 with real `fsync`, with at least 88% of the processors idle before each. With 1 field / 5 fields:
+
+| | ETS | Native | Goal |
+| --- | --- | --- | --- |
+| Write 100 points | 1.5 / 1.6 ms | 1.3 / 1.7 ms | no longer: met, 5 fields are equal within the noise |
+| Write 10,000 points | 21 / 31 ms | 7.8 / 18 ms | half: met / **missed**, it takes 59% |
+| Sums that are not kept, 120,000 points | 116 / 161 ms | 1.5 / 1.5 ms | a fifth: met |
+| Live chart again, 5 minutes, 120,000 points | 6.0 / 6.4 ms | 3.9 / 3.9 ms | no longer: met |
+| The same with 1 hour | 3.0 / 2.3 ms | 2.2 / 2.0 ms | no longer: met |
+| `latest/3` | 26 / 18 µs | 16 / 15 µs | no longer: met |
+
+Beside the goals: 16 writers of 1,000 points 21 / 27 → 7.6 / 11 ms, a flush of 120,000 points 188 / 296 → 70 / 93 ms, and
+opening with as many in the log 280 / 411 → 39 / 71 ms.
+
+**Why the goal is missed.** Of the 18 ms for 10,000 points with five fields, fitting and encoding takes 10, the buffer 5, and
+the log with its `fsync` 3. The first and the last are the same in both versions, so the buffer alone cannot halve
+the whole. Before anything was in Rust, at `eaed36a`, the same write took 60 ms, and 28 ms with one field.
+
+**Writes under load.** With 8 constant readers, a write of 100 points took at most 8 to 14 ms, and 5 to 14 ms with ETS. With 48
+processes that keep all dirty schedulers busy, its median was 34 ms and 37 ms with ETS. So it was no worse than before.
+
+**Small batches** stay in Elixir below 100 points. For 10 points Rust takes longer, 10 to 15 µs in place of 4 to 10. For 50 it
+would save 20 µs at most, of a write that takes over 1 ms.
+
 ## Left to the builder
 
 The names and arguments of the native functions, the hash functions, how many rows a small call has, the size of the
-pieces under a lock, and whether small batches are also fitted in Rust, which is measured in step 5.
+pieces under a lock, and whether small batches are also fitted in Rust, see the results of step 5.
