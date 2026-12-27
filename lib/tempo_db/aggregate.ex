@@ -110,17 +110,74 @@ defmodule TempoDB.Aggregate do
         segments = for {:file, segment} <- sources, do: segment
 
         result =
-          if followed?(snapshot, sources, segments, filter, plan, stats) do
-            add_followed(snapshot, segments, filter, plan, view, stats, max, parts)
-          else
-            %{snapshot | tables: for({:memory, table} <- sources, do: table)}
-            |> Merge.new(segments, filter, view)
-            |> fold_merge(parts, fold(plan, view, stats, max))
+          cond do
+            match?([{:memory, _}], sources) and filter.after_seq == 0 ->
+              [{:memory, source}] = sources
+              follow_memory(snapshot, source, filter, plan, view, stats, max, parts)
+
+            followed?(snapshot, sources, segments, filter, plan, stats) ->
+              add_followed(snapshot, segments, filter, plan, view, stats, max, parts)
+
+            true ->
+              %{snapshot | tables: for({:memory, table} <- sources, do: table)}
+              |> Merge.new(segments, filter, view)
+              |> fold_merge(parts, fold(plan, view, stats, max))
           end
 
         if match?({:ok, _}, result), do: {:cont, result}, else: {:halt, result}
       end)
     end
+  end
+
+  # What `fold/4` makes of the rows of one table. They go on from the last values of each series and from the last window
+  # of the parts, which are all before them.
+  defp follow_memory(snapshot, source, filter, plan, view, stats, max, parts) do
+    size = length(plan.group_by)
+    series = Enum.map(view.tags, &elem(&1, 1))
+    lasts = for {{:last, tags}, values} <- parts, do: {tags, values}
+
+    latest =
+      Enum.max(for({{window, _}, _} <- parts, is_integer(window), do: window), fn -> nil end)
+
+    begun =
+      for {{^latest, group}, fields} when is_integer(latest) <- parts do
+        {latest, group,
+         for(
+           part <- fields,
+           do: for(stat <- [:count, :sum, :min, :max, :increase], do: part[stat])
+         )}
+      end
+
+    query = %{
+      id: snapshot.schema.id,
+      interval: plan.interval,
+      tags: Enum.take(series, size),
+      series: series,
+      fields: Enum.zip_with(view.fields, view.types, fn {_, place}, type -> {place, type} end),
+      wanted: for({name, value} <- filter.tags, do: {view.tag_at[name], value}),
+      stats: stats
+    }
+
+    # These are in the parts already.
+    most = max(2 * max - map_size(parts), 0) + length(lasts) + length(begun)
+
+    case Buffer.increases(source, {filter.from, filter.to}, query, {lasts, begun}, most) do
+      {{:ok, windows, groups, fields}, series, lasts} ->
+        lasts =
+          if lasts == [], do: List.duplicate([], length(series)), else: Enum.zip_with(lasts, & &1)
+
+        sums = pairs(windows, groups, parts_of(fields, length(windows)))
+        parts = Enum.zip_reduce(series, lasts, parts, &Map.put(&3, {:last, &1}, &2))
+
+        {:ok,
+         Enum.reduce(sums, parts, fn {key, values}, parts -> Map.put(parts, key, values) end)}
+
+      :too_many ->
+        too_many(2 * max)
+    end
+  rescue
+    # The table goes when the instance stops.
+    ArgumentError -> {:error, :closed}
   end
 
   # Other sums would need the points a second time. Too many files are an error of the merge.

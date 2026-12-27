@@ -6,13 +6,14 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::iter::repeat;
 
-use rustler::types::tuple::make_tuple;
+use rustler::types::tuple::{get_tuple, make_tuple};
 use rustler::{Atom, Binary, Encoder, Env, NifResult, ResourceArc, Term};
 
 use super::{BUCKET, Buffer, Dictionary, Done, Fail, NONE, Sorted, Values, answer, binary, read};
 use crate::atoms;
-use crate::fit::Type;
+use crate::fit::{Type, kind_of};
 
 /// So many rows are added up at once. A sum holds the lock of a bucket for that long.
 const STEPS: usize = 50_000;
@@ -55,6 +56,33 @@ impl Total {
             float_high: v,
             ..Total::default()
         }
+    }
+
+    /// What was known before, `[count, sum, min, max, _]`. What nobody asked for is nil.
+    fn read(known: &[Term], kind: Type) -> Done<Self> {
+        let [count, sum, low, high, _] = known else {
+            return Err(Fail::Refused);
+        };
+        let mut total = Total {
+            count: count.decode().map_err(|_| Fail::Refused)?,
+            ..Total::default()
+        };
+        match Value::read(*sum, kind)? {
+            Some(Value::Int(v)) => total.int = v,
+            Some(Value::Float(v)) => total.float = v,
+            None => {}
+        }
+        for (term, int, float) in [
+            (low, &mut total.int_low, &mut total.float_low),
+            (high, &mut total.int_high, &mut total.float_high),
+        ] {
+            match Value::read(*term, kind)? {
+                Some(Value::Int(v)) => *int = v.try_into().map_err(|_| Fail::Refused)?,
+                Some(Value::Float(v)) => *float = v,
+                None => {}
+            }
+        }
+        Ok(total)
     }
 
     fn add_int(&mut self, v: i64) {
@@ -124,6 +152,88 @@ impl Total {
             _ => Err(Fail::Refused),
         }
     }
+}
+
+/// A value of a counter.
+#[derive(Clone, Copy)]
+enum Value {
+    Int(i128),
+    Float(f64),
+}
+
+impl Value {
+    fn plus(self, other: Value) -> Done<Value> {
+        match (self, other) {
+            (Value::Int(x), Value::Int(y)) => Ok(Value::Int(x + y)),
+            (Value::Float(x), Value::Float(y)) => Ok(Value::Float(plus(x, y))),
+            _ => Err(Fail::Refused),
+        }
+    }
+
+    /// The rise from an earlier value. After a lower one the counter has started again, from zero.
+    fn since(self, last: Value) -> Value {
+        match (self, last) {
+            (Value::Int(x), Value::Int(y)) if x >= y => Value::Int(x - y),
+            (Value::Float(x), Value::Float(y)) if x >= y => Value::Float(plus(x, -y)),
+            _ => self,
+        }
+    }
+
+    /// None for nil.
+    fn read(term: Term, kind: Type) -> Done<Option<Value>> {
+        if term.is_atom() {
+            let infinite = term == atoms::infinity().encode(term.get_env());
+            return Ok(infinite.then_some(Value::Float(f64::INFINITY)));
+        }
+        match kind {
+            Type::Int => term.decode().map(Value::Int),
+            _ => term.decode().map(Value::Float),
+        }
+        .map(Some)
+        .map_err(|_| Fail::Refused)
+    }
+
+    fn term<'a>(value: Option<Value>, env: Env<'a>) -> Term<'a> {
+        match value {
+            None => atoms::nil().encode(env),
+            Some(Value::Int(v)) => v.encode(env),
+            Some(Value::Float(v)) if v.is_finite() => v.encode(env),
+            Some(Value::Float(_)) => atoms::infinity().encode(env),
+        }
+    }
+}
+
+/// What increases need besides: the last values of each series, which are all rows with the same tags.
+struct Follow<'q> {
+    tags: &'q [usize],
+    known: Known,
+    series: Groups,
+    /// For each field, by series.
+    last: Vec<Vec<Option<Value>>>,
+    /// For each field, by window and group.
+    rises: Vec<Vec<Option<Value>>>,
+    /// The series of each row that counts.
+    of: Vec<u32>,
+}
+
+/// Adds the rises of a field. A row has its place in the bucket, that of its window and group, and its series.
+fn rise(
+    last: &mut [Option<Value>],
+    rises: &mut [Option<Value>],
+    rows: impl Iterator<Item = (usize, usize, usize)>,
+    value: impl Fn(usize) -> Value,
+) -> Done<()> {
+    for (at, place, series) in rows {
+        let value = value(at);
+        if let Some(before) = last[series].replace(value) {
+            let more = value.since(before);
+            rises[place] = Some(match rises[place] {
+                Some(sum) => sum.plus(more)?,
+                None => more,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Hashes a few numbers, for which the hasher of the standard library takes longer than all else here.
@@ -267,13 +377,48 @@ impl Groups {
                 })
                 .collect()
         })?;
+        Ok(self.of(tags))
+    }
+
+    /// The group with the names of a tuple, of which each can be nil.
+    fn named(&mut self, names: Term) -> Done<u32> {
+        let names = get_tuple(names).map_err(|_| Fail::Refused)?;
+        let tags = names
+            .iter()
+            .map(|name| {
+                if name.is_atom() {
+                    return Ok(NONE);
+                }
+                let name = name.decode::<Binary>().map_err(|_| Fail::Refused)?;
+                Ok(self.dictionary.number(name.as_slice()))
+            })
+            .collect::<Done<_>>()?;
+        Ok(self.of(tags))
+    }
+
+    fn of(&mut self, tags: Vec<u32>) -> u32 {
         if let Some(&group) = self.numbers.get(&tags) {
-            return Ok(group);
+            return group;
         }
         let group = self.tags.len() as u32;
         self.numbers.insert(tags.clone(), group);
         self.tags.push(tags);
-        Ok(group)
+        group
+    }
+
+    /// A tuple of names for each group.
+    fn terms<'a>(&self, env: Env<'a>) -> Vec<Term<'a>> {
+        let names = self.dictionary.names.iter();
+        let names: Vec<Term> = names.map(|name| binary(env, name)).collect();
+        let nil = atoms::nil().encode(env);
+        let name = |&number: &u32| match number {
+            NONE => nil,
+            _ => names[number as usize],
+        };
+        self.tags
+            .iter()
+            .map(|tags| make_tuple(env, &tags.iter().map(name).collect::<Vec<_>>()))
+            .collect()
     }
 }
 
@@ -293,6 +438,7 @@ struct Call<'q> {
     /// The rows that count, and the place of each.
     picked: Vec<u32>,
     places: Vec<u32>,
+    follow: Option<Follow<'q>>,
 }
 
 /// What rows have to meet.
@@ -309,6 +455,9 @@ impl Call<'_> {
         // If no window can be there already, it makes no difference where its rows are added up.
         let new = sums.keys.is_empty() && interval.is_some_and(|interval| interval <= BUCKET);
         let apart = apart && !new;
+        if let Some(follow) = &mut self.follow {
+            follow.known = Known::default();
+        }
         if filter.from >= filter.to {
             return Ok(());
         }
@@ -376,13 +525,18 @@ impl Call<'_> {
             }
         }
 
-        let columns: Vec<Option<&[u32]>> = self
-            .tags
-            .iter()
-            .map(|&tag| bucket.tags.get(tag).map(Vec::as_slice))
-            .collect();
+        let columns = |tags: &[usize]| -> Vec<Option<&[u32]>> {
+            tags.iter()
+                .map(|&tag| bucket.tags.get(tag).map(Vec::as_slice))
+                .collect()
+        };
+        let series = self.follow.as_ref().map(|follow| columns(follow.tags));
+        let columns = columns(self.tags);
         let (mut window, mut till) = (0, i64::MIN);
         self.places.clear();
+        if let Some(follow) = &mut self.follow {
+            follow.of.clear();
+        }
 
         for &at in &self.picked {
             let time = bucket.times[at as usize];
@@ -396,6 +550,17 @@ impl Call<'_> {
                     }
                 };
                 self.windows += 1;
+            }
+
+            // The series count for the limit too.
+            let mut max = max;
+            if let (Some(follow), Some(columns)) = (&mut self.follow, &series) {
+                let series =
+                    follow
+                        .known
+                        .group(&mut follow.series, buffer, columns, at as usize)?;
+                follow.of.push(series);
+                max = max.saturating_sub(follow.series.tags.len());
             }
 
             let group = known.group(&mut self.groups, buffer, &columns, at as usize)?;
@@ -423,6 +588,22 @@ impl Call<'_> {
                 .map(|(&at, &place)| (at as usize, place as usize))
                 .filter(|&(at, _)| field.valid[at]);
 
+            if let Some(follow) = &mut self.follow {
+                follow.rises[n].resize(sums.keys.len(), None);
+                follow.last[n].resize(follow.series.tags.len(), None);
+                let (last, rises) = (&mut follow.last[n], &mut follow.rises[n]);
+                let rows = self.picked.iter().zip(&self.places).zip(&follow.of);
+                let rows = rows
+                    .map(|((&at, &place), &series)| (at as usize, place as usize, series as usize))
+                    .filter(|&(at, ..)| field.valid[at]);
+
+                match &field.values {
+                    Values::Int(all) => rise(last, rises, rows, |at| Value::Int(all[at].into()))?,
+                    Values::Float(all) => rise(last, rises, rows, |at| Value::Float(all[at]))?,
+                    Values::Bool(_) | Values::Text(..) => return Err(Fail::Refused),
+                }
+            }
+
             match &field.values {
                 Values::Int(all) => there.for_each(|(at, place)| totals[place].add_int(all[at])),
                 Values::Float(all) => {
@@ -438,26 +619,25 @@ impl Call<'_> {
 
     /// The windows, the groups, and for each field a list of values by stat.
     fn term<'a>(&self, env: Env<'a>, sums: &Sums, stats: &[Atom]) -> Done<Term<'a>> {
-        let names = self.groups.dictionary.names.iter();
-        let names: Vec<Term> = names.map(|name| binary(env, name)).collect();
-        let nil = atoms::nil().encode(env);
-        let name = |&number: &u32| match number {
-            NONE => nil,
-            _ => names[number as usize],
-        };
-        let group = |tags: &Vec<u32>| make_tuple(env, &tags.iter().map(name).collect::<Vec<_>>());
-        let groups: Vec<Term> = self.groups.tags.iter().map(group).collect();
+        let groups = self.groups.terms(env);
 
         let windows: Vec<i64> = sums.keys.iter().map(|&(window, _)| window).collect();
         let of: Vec<Term> = sums.keys.iter().map(|&(_, n)| groups[n as usize]).collect();
-        let field = |(totals, &kind): (&Vec<Total>, &Option<Type>)| {
+        let field = |(n, (totals, &kind)): (usize, (&Vec<Total>, &Option<Type>))| {
             let column = |&stat: &Atom| {
+                if let (true, Some(follow)) = (stat == atoms::increase(), &self.follow) {
+                    // Windows after the last value of the field have none.
+                    let rises = follow.rises[n].iter().copied().chain(repeat(None));
+                    let rises = rises.take(totals.len());
+                    let rises: Vec<Term> = rises.map(|rise| Value::term(rise, env)).collect();
+                    return Ok((stat, rises).encode(env));
+                }
                 let values = totals.iter().map(|total| total.term(env, stat, kind));
                 Ok((stat, values.collect::<Done<Vec<Term>>>()?).encode(env))
             };
             stats.iter().map(column).collect::<Done<Vec<Term>>>()
         };
-        let fields = sums.totals.iter().zip(&self.kinds).map(field);
+        let fields = sums.totals.iter().zip(&self.kinds).enumerate().map(field);
         Ok((atoms::ok(), windows, of, fields.collect::<Done<Vec<_>>>()?).encode(env))
     }
 }
@@ -490,6 +670,7 @@ fn buffer_sums<'a>(
             windows: 0,
             picked: Vec::new(),
             places: Vec::new(),
+            follow: None,
         };
 
         for &(from, to) in &ranges {
@@ -510,6 +691,104 @@ fn buffer_sums<'a>(
             }
         }
         call.term(env, &sums, &stats)
+    };
+    answer(env, sum())
+}
+
+/// What is known from earlier points: `{tags, last values}` for each series, and `{window, group, totals of each field}`
+/// for each window that can go on.
+type Before<'a> = (Vec<(Term<'a>, Vec<Term<'a>>)>, Vec<Begun<'a>>);
+type Begun<'a> = (i64, Term<'a>, Vec<Vec<Term<'a>>>);
+
+/// As `buffer_sums` for one buffer and range, also with the increases, which are those of each series of `tags.1` added
+/// up. Returns the last values of the series too. The most groups are those and the series together.
+#[rustler::nif(schedule = "DirtyCpu")]
+#[allow(clippy::too_many_arguments)]
+fn buffer_increases<'a>(
+    env: Env<'a>,
+    buffer: (ResourceArc<Buffer>, i64),
+    range: (i64, i64),
+    question: Question,
+    tags: (Vec<usize>, Vec<usize>),
+    fields: Vec<(usize, Atom)>,
+    wanted: Vec<(usize, Binary)>,
+    stats: Vec<Atom>,
+    before: Before<'a>,
+) -> NifResult<Term<'a>> {
+    let sum = || {
+        if question.1.is_some_and(|interval| interval <= 0) {
+            return Err(Fail::Refused);
+        }
+        let kinds = fields.iter().map(|&(_, kind)| kind_of(kind));
+        let kinds: Vec<Type> = kinds.collect::<Result<_, _>>().map_err(|_| Fail::Refused)?;
+        let fields: Vec<usize> = fields.iter().map(|&(place, _)| place).collect();
+        let mut sums = Sums::new(fields.len());
+        let mut groups = Groups::default();
+        let mut follow = Follow {
+            tags: &tags.1,
+            known: Known::default(),
+            series: Groups::default(),
+            last: vec![Vec::new(); fields.len()],
+            rises: vec![Vec::new(); fields.len()],
+            of: Vec::new(),
+        };
+
+        for (tags, values) in &before.0 {
+            follow.series.named(*tags)?;
+            if values.len() != kinds.len() {
+                return Err(Fail::Refused);
+            }
+            for ((last, value), &kind) in follow.last.iter_mut().zip(values).zip(&kinds) {
+                last.push(Value::read(*value, kind)?);
+            }
+        }
+        for (window, group, known) in &before.1 {
+            let group = groups.named(*group)?;
+            let place = sums.place((*window, group), usize::MAX)? as usize;
+            if known.len() != kinds.len() {
+                return Err(Fail::Refused);
+            }
+            for (n, (known, &kind)) in known.iter().zip(&kinds).enumerate() {
+                sums.totals[n][place] = Total::read(known, kind)?;
+                follow.rises[n].push(Value::read(known[4], kind)?);
+            }
+        }
+
+        let mut call = Call {
+            question,
+            tags: &tags.0,
+            fields: &fields,
+            kinds: kinds.into_iter().map(Some).collect(),
+            groups,
+            open: Vec::new(),
+            windows: 0,
+            picked: Vec::new(),
+            places: Vec::new(),
+            follow: Some(follow),
+        };
+        if let Some(wanted) = buffer.0.wanted(&wanted, true)? {
+            let (from, to) = range;
+            let last_seq = buffer.1;
+            let filter = Filter {
+                from,
+                to,
+                last_seq,
+                wanted,
+            };
+            call.range(&mut sums, &buffer.0, &filter)?;
+        }
+
+        let added = call.term(env, &sums, &stats)?;
+        let Some(follow) = &call.follow else {
+            return Err(Fail::Refused);
+        };
+        let last = |last: &Vec<Option<Value>>| -> Vec<Term<'a>> {
+            let last = last.iter().copied().chain(repeat(None));
+            let last = last.take(follow.series.tags.len());
+            last.map(|value| Value::term(value, env)).collect()
+        };
+        let lasts: Vec<Vec<Term>> = follow.last.iter().map(last).collect();
+        Ok((added, follow.series.terms(env), lasts).encode(env))
     };
     answer(env, sum())
 }

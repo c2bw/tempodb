@@ -13,7 +13,7 @@ mod atoms {
         datetime = "Elixir.DateTime", iso = "Elixir.Calendar.ISO",
         busy, done, asc, desc, ok, error,
         measurement, row, value, trailing_bytes,
-        count, sum, min, max, infinity, too_many,
+        count, sum, min, max, increase, infinity, too_many,
     }
 }
 

@@ -158,7 +158,15 @@ defmodule TempoDB.CrashWorkload do
   defp wait_for_writes(db, count) do
     {:messages, messages} = Process.info(db, :messages)
 
-    if Enum.count(messages, &match?({_, _, {:request, _, {:write, _, _}}}, &1)) < count do
+    write? = fn
+      {_, _, {:request, _, request}} when is_tuple(request) ->
+        elem(request, 0) in [:write, :write_fitted]
+
+      _ ->
+        false
+    end
+
+    if Enum.count(messages, write?) < count do
       Process.sleep(1)
       wait_for_writes(db, count)
     end

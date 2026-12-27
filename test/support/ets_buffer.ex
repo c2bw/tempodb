@@ -375,6 +375,51 @@ defmodule TempoDB.EtsBuffer do
     if map_size(parts) > max, do: :too_many, else: {:ok, parts}
   end
 
+  @doc """
+  What `TempoDB.Buffer.increases/5` returns, row by row, as one map. The last values of a series are under `{:last, tags}`.
+  """
+  def increases({table, last_seq}, {from, to}, query, {lasts, begun}, max) do
+    parts = Map.new(lasts, fn {tags, values} -> {{:last, tags}, values} end)
+
+    parts =
+      for {window, group, fields} <- begun, into: parts do
+        named =
+          &Map.take(Map.new(Enum.zip([:count, :sum, :min, :max, :increase], &1)), query.stats)
+
+        {{window, group}, Enum.map(fields, named)}
+      end
+
+    table
+    |> fold(query.id, from, to, last_seq, [], &[{&1, &2, &3} | &4], query.wanted)
+    |> Enum.reverse()
+    |> Enum.reduce(parts, fn {time, tags, fields}, parts ->
+      window =
+        if query.interval, do: Integer.floor_div(time, query.interval) * query.interval, else: 0
+
+      at = &if(&2 < tuple_size(&1), do: elem(&1, &2))
+      pick = fn places -> places |> Enum.map(&at.(tags, &1)) |> List.to_tuple() end
+      {key, series} = {{window, pick.(query.tags)}, {:last, pick.(query.series)}}
+      values = for {place, _} <- query.fields, do: at.(fields, place)
+      last = parts[series] || Enum.map(values, fn _ -> nil end)
+
+      row =
+        Enum.zip_with(values, last, fn value, last ->
+          Map.new(query.stats, fn
+            :count -> {:count, if(value == nil, do: 0, else: 1)}
+            :increase -> {:increase, value && TempoDB.Aggregate.increase(value, last)}
+            stat -> {stat, value}
+          end)
+        end)
+
+      now = Enum.zip_with(values, last, &if(&1 == nil, do: &2, else: &1))
+      parts = Map.put(parts, series, now)
+      if not is_map_key(parts, key) and map_size(parts) >= max, do: throw(:too_many)
+      Map.update(parts, key, row, &merge(&1, row))
+    end)
+  catch
+    :too_many -> :too_many
+  end
+
   defp add(rows, query, parts) do
     Enum.reduce(rows, parts, fn {time, tags, fields}, parts ->
       window =

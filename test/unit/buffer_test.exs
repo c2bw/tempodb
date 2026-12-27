@@ -316,6 +316,107 @@ defmodule TempoDB.BufferTest do
     end
   end
 
+  # As `EtsBuffer.increases/5` returns them.
+  defp increases(source, range, query, before, max) do
+    with {{:ok, windows, groups, fields}, series, lasts} <-
+           Buffer.increases(source, range, query, before, max) do
+      keys = Enum.zip(windows, groups) ++ Enum.map(series, &{:last, &1})
+      assert Enum.uniq(keys) == keys
+
+      columns =
+        for field <- fields,
+            do: Enum.zip_with(Keyword.values(field), &Map.new(Enum.zip(query.stats, &1)))
+
+      Map.new(Enum.zip(keys, Enum.zip_with(columns, & &1) ++ Enum.zip_with(lasts, & &1)))
+    end
+  end
+
+  # What is known so far, for the points that follow.
+  defp before(parts) do
+    windows = for {{window, _}, _} <- parts, is_integer(window), do: window
+    latest = Enum.max(windows, fn -> nil end)
+    stats = [:count, :sum, :min, :max, :increase]
+
+    {for({{:last, tags}, values} <- parts, do: {tags, values}),
+     for {{window, group}, fields} <- parts, is_integer(window), window == latest do
+       {window, group, for(field <- fields, do: Enum.map(stats, &field[&1]))}
+     end}
+  end
+
+  property "increases are those of following row by row, also after earlier points" do
+    check all(
+            batches <- batches(),
+            asks <-
+              list_of(
+                fixed_map(%{
+                  interval: interval(),
+                  tags: member_of([[], [0], [2], [2, 0], [0, 1, 2]]),
+                  wanted: member_of([[], [], [{0, "x"}], [{0, "y"}, {1, "é"}], [{0, "none"}]]),
+                  stats: member_of([[:count, :increase], [:count, :increase, :max, :sum, :min]]),
+                  fields:
+                    list_of(member_of([{0, :float64}, {1, :int64}, {4, :float64}]),
+                      min_length: 1,
+                      max_length: 3
+                    ),
+                  times: list_of(time(), length: 3),
+                  seen: integer(50..100),
+                  max: member_of([1, 3, 6, 1_000, 1_000, 1_000])
+                }),
+                length: 12
+              ),
+            max_runs: 200
+          ) do
+      {ets, native} = both(batches)
+
+      for ask <- asks do
+        query = Map.merge(ask, %{id: 1, series: ask.tags ++ ([0, 1, 2] -- ask.tags)})
+        [from, middle, to] = Enum.sort(ask.times)
+        seen = div(ets.rows * ask.seen, 100)
+
+        Enum.reduce_while([{from, middle}, {middle, to}], {[], []}, fn range, before ->
+          wanted = EtsBuffer.increases({ets.table, seen}, range, query, before, ask.max)
+          found = increases({native.table, seen}, range, query, before, ask.max)
+          assert exact(found) == exact(wanted)
+          if wanted == :too_many, do: {:halt, nil}, else: {:cont, before(wanted)}
+        end)
+      end
+
+      EtsBuffer.delete(ets)
+      Buffer.delete(native)
+    end
+  end
+
+  test "increases of floats in tenths, of counters that start again and beyond the floats" do
+    :rand.seed(:exsss, {7, 8, 9})
+
+    rows =
+      for _ <- 1..3_000 do
+        f =
+          if :rand.uniform(300) == 1,
+            do: Enum.random([1.7e308, -1.7e308]),
+            else: :rand.uniform(1_000) / 10
+
+        i = Enum.random([nil, :rand.uniform(1_000), @i64, -@i64 - 1])
+        time = :rand.uniform(180 * @minute) - 60 * @minute
+        {1, time, {Enum.random(["x", "y", nil])}, {f, i, nil, nil}}
+      end
+
+    {ets, native} = both([{1, rows}])
+    query = %{id: 1, series: [0, 1, 2], fields: [{0, :float64}, {1, :int64}], wanted: []}
+
+    for interval <- [nil, @minute, 7 * @minute, 60 * @minute], tags <- [[], [0]] do
+      query =
+        Map.merge(query, %{interval: interval, tags: tags, stats: [:count, :sum, :increase]})
+
+      Enum.reduce([{@first, 11 * @minute}, {11 * @minute, @last}], {[], []}, fn range, before ->
+        wanted = EtsBuffer.increases({ets.table, 3_000}, range, query, before, 100_000)
+        found = increases({native.table, 3_000}, range, query, before, 100_000)
+        assert exact(found) == exact(wanted)
+        before(wanted)
+      end)
+    end
+  end
+
   describe "sums" do
     defp sum(rows, more \\ %{}, max \\ 1_000) do
       buffer = insert!(Buffer.new(), rows, schemas(1))

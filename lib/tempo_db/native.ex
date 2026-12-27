@@ -103,6 +103,9 @@ defmodule TempoDB.Native do
   def buffer_sums(_buffers, _ranges, _question, _tags, _fields, _wanted, _stats),
     do: :persistent_term.get(__MODULE__)
 
+  def buffer_increases(_buffer, _range, _question, _tags, _fields, _wanted, _stats, _before),
+    do: :persistent_term.get(__MODULE__)
+
   def buffer_pack(_buffer, _rows, _place, _shape, _limits, _set_limits),
     do: :persistent_term.get(__MODULE__)
 

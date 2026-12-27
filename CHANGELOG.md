@@ -15,6 +15,10 @@
   earlier query, and about twice for live charts with windows of one minute.
 - **Flushes of many points are faster**: 50,000 points with five fields took 57 ms in place of 245 ms. They also need far
   less memory of the VM.
+- **`write_batch/3` is as fast with atoms as names and with `DateTime` as with strings and integers**: 10,000 points with five
+  fields took 19 ms in place of 86 ms.
+- **`:increase` over points in memory is added up in the native library**: 13 ms in place of 304 ms for 120,000 points. Where
+  files and memory share times, rows are still read.
 - `import/4` takes about two thirds of the time. The processes that read the file also prepare its points for the log,
   so other writes wait less for an import.
 

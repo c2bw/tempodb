@@ -168,6 +168,32 @@ defmodule TempoDB.Buffer do
   end
 
   @doc """
+  As `sums/4` for the rows of one table, `{table, last_seq}`, from one time to another, also with the stat `:increase`. It
+  is that of each series, which are rows with the same `series` tags, added up. All rows are added in their order.
+
+  `query.fields` are `{place, type}`. `before` is `{lasts, begun}`, what earlier points left: `{tags, values}` with the last
+  values of each series, and `{window, group, fields}` with `[count, sum, min, max, increase]` of each field, for windows
+  that can go on. Returns `{{:ok, windows, groups, fields}, series, lasts}` with those and the new ones, where
+  `lasts` has a list for each field. `:too_many` if the groups and series are more than `max` together.
+  """
+  def increases(source, range, query, before, max) do
+    %{interval: interval, tags: tags, series: series, fields: fields} = query
+    question = {query.id, interval && min(interval, @longest), false, max}
+    tags = {tags, series}
+
+    Native.buffer_increases(
+      source,
+      range,
+      question,
+      tags,
+      fields,
+      query.wanted,
+      query.stats,
+      before
+    )
+  end
+
+  @doc """
   The first and last time that a query could return, or `nil`. Later writes can make it larger, never smaller.
   """
   def span(table, id, from, to),
