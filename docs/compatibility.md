@@ -1,7 +1,7 @@
 # Compatibility
 
-What stays the same within 0.1.x, where TempoDB was tested, and where its limits are. A later 0.x, such
-as 0.2, may change functions. The [changelog](../CHANGELOG.md) will say so.
+What stays the same within 0.2.x, where TempoDB was tested, and where its limits are. A later 0.x, such
+as 0.3, may change functions. The [changelog](../CHANGELOG.md) will say so.
 
 ## Functions
 
@@ -9,7 +9,7 @@ The public modules are `TempoDB`, `TempoDB.Query`, `TempoDB.Point`, `TempoDB.Opt
 `TempoDB.Rollups`, `TempoDB.Offline`, `TempoDB.Telemetry`, `TempoDB.Chart` and `TempoDB.Error`.
 Anything that their documentation does not show can change at any time.
 
-| Within 0.1.x | Stays | May change |
+| Within 0.2.x | Stays | May change |
 | --- | --- | --- |
 | Functions, options, struct fields, Telemetry events | None is removed or renamed. No default changes in a way that loses points | New ones |
 | Errors | The form, an atom or `{atom, map}`, and the meaning of each atom | New atoms, and new keys in the maps |
@@ -23,7 +23,7 @@ Because new errors may come, end a `case` with a clause for any `{:error, reason
 The storage version is a number of its own, in the file `VERSION`. This is version 3, described in the
 [storage format](storage-format.md).
 
-- **Newer releases read older data.** Every 0.1.x opens the directories of an earlier 0.1.x.
+- **Newer releases read older data.** Every 0.2.x opens the directories of 0.1.x and of an earlier 0.2.x.
 - **Older releases may not read newer data.** They then refuse with `:unsupported_version`, or with an
   error about a damaged file, and never guess.
 - **Other storage versions are refused**, and nothing in the directory is changed. Versions 1 and 2 were
@@ -40,8 +40,8 @@ Make a `TempoDB.backup/2` before you change to a new release. The release that m
 | The same kernel, Debian 12 container, overlayfs, Elixir 1.17.3, OTP 27.3.4 | All tests |
 | tmpfs | Only a test with a full disk. It keeps nothing over a restart of the machine |
 | ext2, ext3, xfs, btrfs, f2fs, zfs | Accepted, not tested |
-| musl | Only the package in a new application, on Alpine with x86-64. Alpine needs the package `util-linux`, because `flock` of BusyBox lacks options |
-| arm64 | Not tested. The native libraries support it |
+| musl | Only the package in a new application, on Alpine with x86-64 and arm64. Alpine needs the package `util-linux`, because `flock` of BusyBox lacks options |
+| arm64 | Only the package in a new application, on Debian and Alpine |
 | Network and FUSE file systems | Refused |
 | macOS, Windows | Refused |
 
@@ -53,7 +53,7 @@ TempoDB and two dependencies have precompiled native libraries:
 | Library | Tested | Used for |
 | --- | --- | --- |
 | TempoDB | NIF 2.16 | Everything. On other systems it compiles with a warning, and no database opens. `TEMPO_DB_BUILD_FROM_SOURCE=1` builds it with Rust |
-| Vortex | 0.1.8, NIF 2.16 | All files with data |
+| Vortex | 0.1.9, NIF 2.16 | All files with data |
 | Downsampler | 0.2.1 | Queries with `:downsample` only. Needs glibc 2.34 or later, or musl. Without the library these queries return `:native_unavailable` |
 
 ## Limits

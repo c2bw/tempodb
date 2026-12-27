@@ -1,7 +1,7 @@
 defmodule TempoDB.MixProject do
   use Mix.Project
 
-  @version "0.1.1"
+  @version "0.2.0"
   @source_url "https://github.com/c2bw/tempodb"
 
   def project do
@@ -31,7 +31,7 @@ defmodule TempoDB.MixProject do
 
   defp deps do
     [
-      {:vortex, "~> 0.1.8"},
+      {:vortex, "~> 0.1.9"},
       {:rustler, "~> 0.38.0", runtime: false},
       {:rustler_precompiled, "~> 0.10"},
       {:downsampler, "~> 0.2.1"},

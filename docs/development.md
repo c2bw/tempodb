@@ -81,8 +81,7 @@ log is kept. The test is "a flush right after recovery keeps the empty log that 
 ## Not verified
 
 - Loss of power, crash of the kernel, and drives that ignore `fsync`.
-- arm64, xfs, btrfs, f2fs and zfs. On musl only the package in a new application.
-- The release workflow on GitHub, and the libraries for arm64, which only it can build.
+- xfs, btrfs, f2fs and zfs. On arm64 and musl only the package in a new application.
 - Behavior over days of real time, with thousands of files, or with very many series.
 - Cold reads, meaning without the page cache.
 - Backups to network or removable file systems.

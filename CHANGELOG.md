@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+**Large results, `:increase` and flushes are several times faster**, as points in memory are now in a native library of
+TempoDB. Functions and the storage format are the same, so nothing has to change in applications on Linux with x86-64 or
+arm64. As before any update, make a `TempoDB.backup/2`.
 
 ### Changed
 
@@ -26,6 +30,8 @@
   of 148 ms for 100,000 points.
 - `import/4` takes about two thirds of the time. The processes that read the file also prepare its points for the log,
   so other writes wait less for an import.
+- A process that asks for a large result gets a heap in which it fits at once, unless it has a `max_heap_size`.
+- Needs Vortex 0.1.9.
 
 ## 0.1.1
 

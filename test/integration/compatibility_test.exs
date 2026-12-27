@@ -92,7 +92,7 @@ defmodule TempoDB.CompatibilityTest do
     end
   end
 
-  # A change of these lists needs an entry in the changelog, and a removal a new minor version (0.2).
+  # A change of these lists needs an entry in the changelog, and a removal a new minor version (0.3).
   test "the public functions" do
     functions = fn module ->
       Code.ensure_loaded!(module)
