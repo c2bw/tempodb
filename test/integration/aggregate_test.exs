@@ -3,6 +3,8 @@ defmodule TempoDB.AggregateTest do
   # Not async: it traces calls.
   use ExUnit.Case, async: false
 
+  import TempoDB.Calls
+
   alias TempoDB.{Native, Reference}
 
   @moduletag :tmp_dir
@@ -10,28 +12,6 @@ defmodule TempoDB.AggregateTest do
   @second 1_000_000
   @minute 60 * @second
   @hour 60 * @minute
-
-  # How often a function is called while another one runs, by this process and those that it starts.
-  defp calls({module, name, arity}, function) do
-    test = self()
-    collector = spawn_link(fn -> collect(test, 0) end)
-    :erlang.trace_pattern({module, name, arity}, true, [:global])
-    :erlang.trace(self(), true, [:call, :set_on_spawn, {:tracer, collector}])
-    result = function.()
-    :erlang.trace(self(), false, [:call, :set_on_spawn])
-    :erlang.trace_pattern({module, name, arity}, false, [:global])
-    reference = :erlang.trace_delivered(:all)
-    receive do: ({:trace_delivered, :all, ^reference} -> :ok)
-    send(collector, :stop)
-    receive do: ({:calls, count} -> {result, count})
-  end
-
-  defp collect(test, count) do
-    receive do
-      {:trace, _, :call, _} -> collect(test, count + 1)
-      :stop -> send(test, {:calls, count})
-    end
-  end
 
   defp write(db, points) do
     for batch <- Enum.chunk_every(points, 10_000),

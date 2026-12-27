@@ -2,6 +2,8 @@ defmodule TempoDB.ColumnsTest do
   @moduledoc "Results as columns have the same points as queries, wherever the points are."
   use ExUnit.Case, async: true
 
+  import TempoDB.Calls
+
   alias TempoDB.{Reader, Reference}
 
   @moduletag :tmp_dir
@@ -163,16 +165,10 @@ defmodule TempoDB.ColumnsTest do
     :ok = TempoDB.flush(db)
     {:ok, _} = TempoDB.columns(db, "m")
 
-    work = fn fun ->
-      {:reductions, before} = Process.info(self(), :reductions)
-      {:ok, _} = fun.()
-      {:reductions, later} = Process.info(self(), :reductions)
-      later - before
-    end
-
-    points = work.(fn -> TempoDB.query(db, "m") end)
-    columns = work.(fn -> TempoDB.columns(db, "m") end)
-    assert columns * 2 < points, inspect({columns, points})
+    # A stream makes a row of each point, so the calls are seen.
+    merges = &elem(calls({TempoDB.Merge, :new, :_}, &1), 1)
+    assert merges.(fn -> "m" |> TempoDB.Query.new() |> TempoDB.stream(db) |> Stream.run() end) > 0
+    assert merges.(fn -> {:ok, _} = TempoDB.columns(db, "m") end) == 0
     :ok = TempoDB.close(db)
   end
 
