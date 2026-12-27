@@ -107,6 +107,11 @@ defmodule TempoDB.Native do
   def buffer_prepend(_buffer, _query, _columns, _wanted, _place, _lists),
     do: :persistent_term.get(__MODULE__)
 
+  def buffer_fill(_buffer, _id, _kinds, _columns), do: :persistent_term.get(__MODULE__)
+
+  def buffer_table(_buffer, _query, _columns, _wanted, _place),
+    do: :persistent_term.get(__MODULE__)
+
   def buffer_packed(_buffer, _query, _columns, _wanted, _place),
     do: :persistent_term.get(__MODULE__)
 

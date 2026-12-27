@@ -3,8 +3,7 @@ defmodule TempoDB.AggregateTest do
   # Not async: it traces calls.
   use ExUnit.Case, async: false
 
-  alias TempoDB.Reference
-  alias TempoDB.Storage.Vortex, as: Adapter
+  alias TempoDB.{Native, Reference}
 
   @moduletag :tmp_dir
   @moduletag :capture_log
@@ -115,12 +114,8 @@ defmodule TempoDB.AggregateTest do
       write(db, first)
       :ok = TempoDB.flush(db)
       query = fn -> TempoDB.query(db, "m", aggregate: :increase, interval: {:minutes, 5}) end
-      {_, count} = calls({Adapter, :follow, 6}, query)
+      {_, count} = calls({Native, :buffer_fill, 4}, query)
       assert count > 0
-      # With about a point in each window, rows are faster.
-      narrow = [aggregate: :increase, interval: {:seconds, 2}, select: [:n], group_by: [:host]]
-      wanted = {:ok, Reference.query(first, "m", narrow)}
-      assert {^wanted, 0} = calls({Adapter, :follow, 6}, fn -> TempoDB.query(db, "m", narrow) end)
       check(db, first)
 
       # Points in memory, behind those in files.

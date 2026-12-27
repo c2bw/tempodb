@@ -6,7 +6,16 @@ defmodule TempoDB.Columns do
   # To make lists twice, for a batch and for the result, takes most of the time for points in memory, for the garbage. So
   # `run/3` only counts them at first, for the limits. At the end they go right in front of the lists of the result.
 
-  alias TempoDB.{Buffer, Merge, Plan, Point}
+  alias TempoDB.{Buffer, Merge, Plan, Point, Rollup, Room, Snapshot}
+  alias TempoDB.Storage.Vortex, as: Adapter
+
+  # From about so many rows on, it is worth to prepare for them.
+  @many 2_000
+  # So many rows that share times are sorted at once, in native memory.
+  @sort_rows 500_000
+  @sort_bytes 256 * 1024 * 1024
+  # Sorted rows that become lists at once.
+  @batch 65_536
 
   @doc "Returns `{:ok, %{timestamps: times, tags: columns, fields: columns}}`."
   def run(snapshot, plan, view) do
@@ -25,6 +34,13 @@ defmodule TempoDB.Columns do
 
     plan = Plan.after_floor(plan, snapshot.floor)
 
+    # An entry of a list for each value, and numbers. Twice that, as batches are copied into the result.
+    words = 2 * (3 + 2 * length(view.tags) + 4 * length(view.fields))
+    rows = expected(snapshot, plan, view)
+    Room.with_room(rows * words, fn -> read_all(snapshot, plan, view, keep) end)
+  end
+
+  defp read_all(snapshot, plan, view, keep) do
     with {:ok, groups, filter} <- groups(snapshot, plan),
          how = {plan, filter, view, keep, &Merge.memory_sizes/6},
          {:ok, {_, {batches, _, _}}} <- read(groups, snapshot, how, {0, {[], 0, 0}}),
@@ -34,6 +50,47 @@ defmodule TempoDB.Columns do
   # What was counted of a buffer stands for all before it.
   defp add({_, _, {table, _, _}} = more, [{_, _, {table, _, _}} | batches]), do: [more | batches]
   defp add(batch, batches), do: [batch | batches]
+
+  @doc "Whether so many rows are worth to prepare for them."
+  def many?(rows), do: rows >= @many
+
+  @doc "About how many rows a plan returns, one of `TempoDB.Plan.after_floor/2`. That is 0 if its limit allows only few."
+  def expected(_, %{limit: limit}, _) when limit != nil and limit < @many, do: 0
+
+  def expected(snapshot, plan, view) do
+    filter = Plan.filter(plan)
+
+    most =
+      min(plan.limit || snapshot.options.max_result_points, snapshot.options.max_result_points)
+
+    files =
+      for s <- snapshot.segments, s.max_ts >= filter.from, s.min_ts < filter.to do
+        # As if each value of a tag had as many rows.
+        values = for {name, _} <- filter.tags, do: values(s, view.tag_at[name])
+        div(Rollup.rows_between(s, filter.from, filter.to), Enum.max(values, fn -> 1 end))
+      end
+
+    files = Enum.sum(files)
+    if files >= most, do: most, else: min(files + in_memory(snapshot, filter, view), most)
+  end
+
+  defp values(segment, at) do
+    case Enum.at(segment.tag_sets, at) do
+      [_ | _] = set -> length(set)
+      _ -> 1
+    end
+  end
+
+  defp in_memory(snapshot, filter, view) do
+    snapshot.tables
+    |> Enum.map(fn {table, last_seq} ->
+      Buffer.count(table, Merge.memory_query(snapshot, filter, view, :asc, last_seq))
+    end)
+    |> Enum.sum()
+  rescue
+    # The table goes when the instance stops. Whoever reads next finds out.
+    ArgumentError -> 0
+  end
 
   @doc "Groups sources into non-overlapping chronological runs for `run/3` and `Export.run/4`."
   def groups(snapshot, plan) do
@@ -50,6 +107,17 @@ defmodule TempoDB.Columns do
   def fold_group(sources, snapshot, plan, filter, view, acc, fun) do
     batch = open(sources, snapshot, {filter, view, plan.order, nil}, &Merge.memory_columns/6)
     with {:ok, {_, acc}} <- collect(batch, nil, fun, {0, acc}), do: {:ok, acc}
+  end
+
+  @doc """
+  Gives the points of a plan, a batch `{count, times, seqs, tags, fields}` at a time, to a function that returns
+  `{:ok, acc}` or an error. The plan is one of `TempoDB.Plan.after_floor/2`.
+  """
+  def fold(snapshot, plan, view, acc, fun) do
+    with {:ok, groups, filter} <- groups(snapshot, plan),
+         how = {plan, filter, view, fun, &Merge.memory_columns/6},
+         {:ok, {_, acc}} <- read(groups, snapshot, how, {0, acc}),
+         do: {:ok, acc}
   end
 
   defp read([], _, _, done), do: {:ok, done}
@@ -111,10 +179,107 @@ defmodule TempoDB.Columns do
        ),
        do: memory.(snapshot, source, filter, view, order, limit)
 
-  defp open(sources, snapshot, {filter, view, order, limit}, _) do
+  defp open(sources, snapshot, {filter, view, order, limit} = how, _) do
+    with :no <- sorted(sources, snapshot, filter, view, limit) do
+      open_merge(sources, snapshot, how)
+    else
+      {:ok, table} -> slices(table, view, order, 0)
+      error -> error
+    end
+  end
+
+  defp open_merge(sources, snapshot, {filter, view, order, limit}) do
     snapshot = %{snapshot | tables: for({:memory, table} <- sources, do: table)}
     segments = for {:file, segment} <- sources, do: segment
     snapshot |> Merge.new(segments, filter, view, order, limit) |> merged(view)
+  end
+
+  @doc "About how many rows of files are among sources of `groups/3`. Those in memory are not counted."
+  def rows_in(sources, filter) do
+    Enum.sum(for {:file, s} <- sources, do: Rollup.rows_between(s, filter.from, filter.to))
+  end
+
+  # Sources that share times as one sorted table, or `:no` if they are few or too many rows. It is all in native memory, so
+  # that there are no rows on the way to columns.
+  defp sorted(sources, snapshot, %{after_seq: 0} = filter, view, limit) do
+    files = for {:file, segment} <- sources, do: segment
+    rows = rows_in(sources, filter)
+    tables = for {:memory, table} <- sources, do: table
+
+    # With a limit, most of them could be read for nothing.
+    if length(files) <= snapshot.options.max_open_segments and rows <= @sort_rows and
+         (limit == nil or rows <= 2 * limit) do
+      rows = rows + in_memory(%{snapshot | tables: tables}, filter, view)
+      if many?(rows), do: sort(sources, snapshot, filter, view), else: :no
+    else
+      :no
+    end
+  end
+
+  defp sorted(_, _, _, _, _), do: :no
+
+  defp sort(sources, snapshot, filter, view) do
+    names = &Enum.map(&1, fn {name, _} -> name end)
+
+    schema = %{
+      snapshot.schema
+      | tags: names.(view.tags),
+        fields: Enum.zip(names.(view.fields), view.types)
+    }
+
+    sources
+    |> Enum.reduce_while({:ok, [], @sort_rows, @sort_bytes}, fn source,
+                                                                {:ok, tables, rows, bytes} ->
+      case table(source, snapshot, schema, filter, view, rows, bytes) do
+        {:ok, more, count, size} -> {:cont, {:ok, more ++ tables, rows - count, bytes - size}}
+        :too_large -> {:halt, :no}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, [], _, _} -> :no
+      {:ok, tables, _, _} -> Adapter.sort_together(tables)
+      other -> other
+    end
+  end
+
+  defp table({:file, segment}, snapshot, schema, filter, _view, rows, bytes) do
+    with {:ok, file} <- Snapshot.open(snapshot, segment) do
+      range = {filter.from, filter.to}
+      found = Adapter.table(file, schema, range, rows, bytes, filter.tags)
+      Snapshot.close(snapshot, file)
+
+      with {:ok, table, count, size} <- found,
+           {:ok, true} <- Adapter.in_order?(table, segment.max_ts) do
+        Snapshot.count(snapshot, :batches_read)
+        Snapshot.count(snapshot, :rows_read, count)
+        {:ok, [table], count, size}
+      else
+        # The merge depends on the order of rows, and so would whoever gets them.
+        {:ok, false} -> Snapshot.corrupt(snapshot, segment, :order)
+        other -> other
+      end
+    end
+    |> Snapshot.in_segment(snapshot, segment)
+  end
+
+  defp table({:memory, source}, snapshot, schema, filter, view, rows, bytes),
+    do: Merge.memory_tables(snapshot, source, filter, view, schema, rows, bytes)
+
+  # From one end of a table to the other. `done` rows have been returned.
+  defp slices(table, view, order, done) do
+    count = min(Adapter.size(table) - done, @batch)
+    start = if order == :asc, do: done, else: Adapter.size(table) - done - count
+
+    if count == 0 do
+      :done
+    else
+      with {:ok, slice} <- Adapter.slice(table, start, count),
+           {:ok, columns} <- Adapter.columns(slice, view) do
+        columns = if order == :asc, do: columns, else: Merge.backwards(columns)
+        {:ok, columns, fn -> slices(table, view, order, done + count) end}
+      end
+    end
   end
 
   defp merged(merge, view) do
@@ -154,11 +319,12 @@ defmodule TempoDB.Columns do
     {most, take.(times), take.(seqs), Enum.map(tags, take), Enum.map(fields, take)}
   end
 
+  @doc false
   # The same as `TempoDB.Schema.row_bytes/1` for each row.
-  defp bytes({count, bytes, _}, view),
+  def bytes({count, bytes, _}, view),
     do: count * Point.overhead(length(view.tags) + length(view.fields)) + bytes
 
-  defp bytes({count, _, _, tags, fields}, view) do
+  def bytes({count, _, _, tags, fields}, view) do
     texts = for {column, :string} <- Enum.zip(fields, view.types), do: column
 
     rows = count * Point.overhead(length(tags) + length(fields))
@@ -186,6 +352,8 @@ defmodule TempoDB.Columns do
   end
 
   defp prepend({_, _, {table, query, last}}, lists), do: Buffer.prepend(table, query, last, lists)
+
+  defp prepend({_, times, _, tags, fields}, {[], _, _}), do: {times, tags, fields}
 
   defp prepend({_, times, _, tags, fields}, {all_times, all_tags, all_fields}) do
     {times ++ all_times, Enum.zip_with(tags, all_tags, &++/2),

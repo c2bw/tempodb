@@ -6,6 +6,7 @@
 //! never while its holder waits for a bucket. A reader may take it while it holds a bucket. So nobody waits in a circle.
 
 mod columns;
+mod fill;
 mod pack;
 mod sums;
 

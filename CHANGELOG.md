@@ -9,18 +9,21 @@
   x86-64 or arm64, with glibc or musl. Elsewhere TempoDB still compiles, with a warning.
 - `:max_buffer_bytes` also counts what few points in each five minutes take beyond their estimate. Such points are flushed
   earlier than before.
-- **`:increase` without a rollup is three to five times as fast** for 10,000 points or more in files, alone or with
-  `:count`. With few points for each window of a series, or with other aggregates beside it, it takes as long as before.
 - **Aggregates of points in memory are much faster**: over 20 times where nothing was kept from an
   earlier query, and about twice for live charts with windows of one minute.
 - **Flushes of many points are faster**: 50,000 points with five fields took 57 ms in place of 245 ms. They also need far
   less memory of the VM.
 - **`write_batch/3` is as fast with atoms as names and with `DateTime` as with strings and integers**: 10,000 points with five
   fields took 19 ms in place of 86 ms.
-- **`:increase` over points in memory is added up in the native library**: 13 ms in place of 304 ms for 120,000 points. Where
-  files and memory share times, rows are still read.
+- **`:increase` is added up in the native library**: 13 ms in place of 304 ms for 120,000 points in memory. With other
+  aggregates beside it, it took 40 ms in place of 201 ms for 100,000 points in a file.
+- **Queries that return many points are about twice as fast**: 100,000 points with five fields from a file took 181 ms in
+  place of 403 ms. Points of the same moment share its `DateTime`, so results with several series also take less memory.
+- **Late points slow queries down less**: where files and memory share times, `columns/3` took 112 ms in place of 436 ms, and
+  `:increase` 109 ms in place of 262 ms.
 - **`columns/3` and downsampling are faster for points in memory**: `columns/3` took 84 ms in place of 372 ms for 120,000
-  points with five fields, and a chart of 12,000 points 4 ms in place of 21 ms.
+  points with five fields, and a chart of 12,000 points 4 ms in place of 21 ms. From a file, `columns/3` took 32 ms in place
+  of 148 ms for 100,000 points.
 - `import/4` takes about two thirds of the time. The processes that read the file also prepare its points for the log,
   so other writes wait less for an import.
 

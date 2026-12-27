@@ -57,6 +57,15 @@ impl Column {
         }
     }
 
+    /// Adds a value to a column of text.
+    pub(super) fn push_text(&mut self, value: Option<&[u8]>) -> Done<()> {
+        let Data::Text(text) = &mut self.data else {
+            return Err(Fail::Refused);
+        };
+        self.valid.push(u8::from(value.is_some()));
+        text.push(value.unwrap_or_default())
+    }
+
     /// Adds some rows of a bucket. It has no such field if the field is newer.
     pub(super) fn extend(&mut self, field: Option<&Field>, kind: Type, rows: &[u32]) -> Done<()> {
         let Some(field) = field else {
@@ -95,7 +104,7 @@ impl Column {
     }
 
     /// `{data, offsets, validity}`, with nil for offsets that are not needed and if no value is nil.
-    fn term<'a>(&self, env: Env<'a>) -> Term<'a> {
+    pub(super) fn term<'a>(&self, env: Env<'a>) -> Term<'a> {
         let nil = atoms::nil().encode(env);
         let (data, offsets) = match &self.data {
             Data::Fixed(bytes) => (binary(env, bytes), nil),

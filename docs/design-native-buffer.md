@@ -236,5 +236,29 @@ tags in memory, unless something else is said.
   their values right in front of the lists of the result.
 - **Downsampling** gets packed numbers (`packed/3`), as from files.
 
-Where a buffer shares times with a file or another buffer, increases and columns still merge rows in Elixir. Queries that
-return points still make a struct for each, which is most of their time.
+### Large results, also from files
+
+With all of this, most of the time of large results went to garbage collection: the live part of a growing result is copied
+again and again. For 100,000 points it was two thirds of 310 ms. More native code would not have changed that. So:
+
+- **Room at once.** `TempoDB.Room` gives the caller a heap in which the result fits, for as long as it is built. It does nothing
+  for small results, for processes that have such a heap already, and for those with a `max_heap_size`.
+- **Points from columns** (`TempoDB.Points`), without a tuple for each row in between. Points of a moment share its `DateTime`.
+- **Sources that share times are sorted by Vortex** in native memory, as for compaction, and then become columns.
+- **Increases** put columns, from wherever they are, into a buffer of their own for one use (`with_rows/4`). Rows are
+  added in the same order as before, so sums stay the same to the last bit.
+
+| 100,000 points, five fields | Before | Now |
+| --- | --- | --- |
+| Points from memory | 385 ms | 173 ms |
+| Points from a file | 403 ms | 181 ms |
+| Points from a file, with 30,000 late ones in memory | 495 ms | 296 ms |
+| `columns/3` from a file | 148 ms | 32 ms |
+| `columns/3` with the late points | 436 ms | 112 ms |
+| `:increase` by host from a file | 54 ms | 46 ms |
+| The same with `:mean` and `:max` | 201 ms | 40 ms |
+| `:increase` with the late points | 262 ms | 109 ms |
+
+Below 2,000 points, rows are read and merged as before, and so are streams. The same goes for more than 500,000 rows that share
+times, as they would need much memory. A struct made in the library would have its own copy of its keys, so points are
+still made in Elixir.

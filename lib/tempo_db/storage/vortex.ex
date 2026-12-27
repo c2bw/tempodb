@@ -348,6 +348,12 @@ defmodule TempoDB.Storage.Vortex do
   # A set is nil for a tag with many values.
   defp join_sets(found, sets), do: Enum.zip_with(found, sets, &(&1 && add_values(&1, &2)))
 
+  @doc "A table with the columns of a schema from `{count, {times, seqs}, tags, fields}` of `TempoDB.Buffer.table/3`."
+  def from_packed({count, keys, tags, fields}, schema) do
+    packed = {:packed, {count, nil, nil, nil, nil}, keys, tags, fields, nil}
+    with {:ok, table, _} <- packed_table(packed, columns(schema), nil), do: {:ok, table}
+  end
+
   defp packed_table({:packed, stats, {times, seqs}, tags, fields, _}, columns, path) do
     {rows, min_ts, max_ts, min_seq, max_seq} = stats
 
@@ -662,6 +668,15 @@ defmodule TempoDB.Storage.Vortex do
           do: {"#{function}#{n}", {function, name}}
 
     Array.aggregate(table, wanted)
+  end
+
+  @doc "Whether the rows of a table are in order of time and sequence, and none is after a time."
+  def in_order?(table, last) do
+    with {:ok, true} <- ordered?(table),
+         {:ok, %{last: found}} <- Array.aggregate(table, last: {:max, "ts_us"}) do
+      {:ok, found == nil or found <= last}
+    end
+    |> translate(nil)
   end
 
   # Compares each row with the next one.
@@ -998,6 +1013,8 @@ defmodule TempoDB.Storage.Vortex do
   end
 
   def size(table), do: Array.length(table)
+
+  def bytes(table), do: Array.nbytes(table)
 
   def slice(table, start, count), do: translate(Array.slice(table, start, count), nil)
 

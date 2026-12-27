@@ -10,6 +10,7 @@ defmodule TempoDB.Reader do
     Export,
     Merge,
     Plan,
+    Points,
     Query,
     Rollup,
     Schema,
@@ -115,15 +116,19 @@ defmodule TempoDB.Reader do
   end
 
   defp rows(snapshot, %{aggregates: nil} = plan, view) do
+    with :few <- Points.run(snapshot, plan, view), do: few_rows(snapshot, plan, view)
+  end
+
+  defp rows(snapshot, plan, view), do: Aggregate.run(snapshot, plan, view)
+
+  defp few_rows(snapshot, plan, view) do
     plan = Plan.after_floor(plan, snapshot.floor)
 
     merge =
       Merge.new(snapshot, snapshot.segments, Plan.filter(plan), view, plan.order, plan.limit)
 
-    collect(merge, plan, snapshot.options, {[], 0, 0, Schema.points(view)})
+    collect(merge, plan, snapshot.options, {[], 0, 0, Schema.known(view)})
   end
-
-  defp rows(snapshot, plan, view), do: Aggregate.run(snapshot, plan, view)
 
   defp collect(merge, plan, options, acc) do
     case Merge.next(merge) do
@@ -201,7 +206,7 @@ defmodule TempoDB.Reader do
           {:ok, view} when plan.aggregates == nil and plan.downsample == nil ->
             filter = plan |> Plan.after_floor(snapshot.floor) |> Plan.filter()
             merge = Merge.new(snapshot, snapshot.segments, filter, view, plan.order, plan.limit)
-            Map.merge(state, %{known: Schema.points(view), left: plan.limit, merge: merge})
+            Map.merge(state, %{known: Schema.known(view), left: plan.limit, merge: merge})
 
           {:ok, view} ->
             rows = snapshot |> rows(plan, view) |> Snapshot.explain(snapshot) |> ok!()

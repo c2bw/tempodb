@@ -173,12 +173,23 @@ defmodule TempoDB.Schema do
 
   @hour 3_600_000_000
   # So many different sets of tags are kept while points are built.
+  alias TempoDB.Storage.Vortex
+
   @shared_tags 1000
 
   @doc "What `point/2` needs to build points with the columns of a view."
-  def points(view) do
+  def known(view) do
     names = fn columns -> Enum.map(columns, &elem(&1, 0)) end
-    %{tags: names.(view.tags), fields: names.(view.fields), shared: %{}, hour: nil, start: nil}
+
+    %{
+      tags: names.(view.tags),
+      fields: names.(view.fields),
+      shared: %{},
+      hour: nil,
+      start: nil,
+      time: nil,
+      timestamp: nil
+    }
   end
 
   @doc """
@@ -186,10 +197,67 @@ defmodule TempoDB.Schema do
   is absent.
 
   Points that follow each other are mostly of the same hour, and many have the same tags. So the calendar is
-  asked once for each hour, and points with the same tags share one map.
+  asked once for each hour, and points with the same tags share one map. Those of the same moment share its timestamp.
   """
   @spec point({{integer(), pos_integer()}, tuple(), tuple()}, map()) :: {TempoDB.Point.t(), map()}
   def point({{time, _seq}, tags, fields}, known) do
+    known = timestamp(time, known)
+    {names, known} = shared(tags, known)
+    fields = field_map(known.fields, fields)
+    {%TempoDB.Point{timestamp: known.timestamp, tags: names, fields: fields}, known}
+  end
+
+  @doc "Puts the points of a batch of columns, `{count, times, seqs, tags, fields}`, in front of others, the last one first."
+  def points({count, times, _, tags, fields}, points, known) do
+    # Tuples of tags for the map of those that are known, but none for the fields.
+    add(times, Vortex.zip(tags, count), field_maps(known.fields, fields, count), points, known)
+  end
+
+  defp add([time | times], [tags | more_tags], [fields | more_fields], points, known) do
+    known = timestamp(time, known)
+    {names, known} = shared(tags, known)
+    point = %TempoDB.Point{timestamp: known.timestamp, tags: names, fields: fields}
+    add(times, more_tags, more_fields, [point | points], known)
+  end
+
+  defp add([], [], [], points, known), do: {points, known}
+
+  defp field_maps([a], [as], _), do: for(x <- as, do: %{a => x})
+  defp field_maps([a, b], [as, bs], _), do: maps(a, b, as, bs)
+  defp field_maps([a, b, c], [as, bs, cs], _), do: maps(a, b, c, as, bs, cs)
+  defp field_maps([a, b, c, d], [as, bs, cs, ds], _), do: maps(a, b, c, d, as, bs, cs, ds)
+
+  defp field_maps([a, b, c, d, e], [as, bs, cs, ds, es], _),
+    do: maps(a, b, c, d, e, as, bs, cs, ds, es)
+
+  defp field_maps(names, columns, count),
+    do: columns |> Vortex.zip(count) |> Enum.map(&field_map(names, &1))
+
+  defp maps(a, b, [x | xs], [y | ys]), do: [%{a => x, b => y} | maps(a, b, xs, ys)]
+  defp maps(_, _, [], []), do: []
+
+  defp maps(a, b, c, [x | xs], [y | ys], [z | zs]),
+    do: [%{a => x, b => y, c => z} | maps(a, b, c, xs, ys, zs)]
+
+  defp maps(_, _, _, [], [], []), do: []
+
+  defp maps(a, b, c, d, [x | xs], [y | ys], [z | zs], [v | vs]),
+    do: [%{a => x, b => y, c => z, d => v} | maps(a, b, c, d, xs, ys, zs, vs)]
+
+  defp maps(_, _, _, _, [], [], [], []), do: []
+
+  defp maps(a, b, c, d, e, [x | xs], [y | ys], [z | zs], [v | vs], [w | ws]) do
+    [
+      %{a => x, b => y, c => z, d => v, e => w}
+      | maps(a, b, c, d, e, xs, ys, zs, vs, ws)
+    ]
+  end
+
+  defp maps(_, _, _, _, _, [], [], [], [], []), do: []
+
+  defp timestamp(time, %{time: time} = known), do: known
+
+  defp timestamp(time, known) do
     hour = Integer.floor_div(time, @hour)
 
     known =
@@ -207,9 +275,7 @@ defmodule TempoDB.Schema do
         microsecond: {rem(rest, 1_000_000), 6}
     }
 
-    {names, known} = shared(tags, known)
-    fields = field_map(known.fields, fields)
-    {%TempoDB.Point{timestamp: timestamp, tags: names, fields: fields}, known}
+    %{known | time: time, timestamp: timestamp}
   end
 
   defp field_map([k1], {v1}), do: %{k1 => v1}

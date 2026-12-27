@@ -110,6 +110,7 @@ defmodule TempoDB.Buffer do
 
   # Rows that go in front of lists at once.
   @prepend 4_096
+  @longest_count 0xFFFFFFFF
 
   @doc "As `columns/3`, but returns only `{count, bytes}`, the latter of all strings in these columns."
   def sizes(table, query, place) do
@@ -149,6 +150,28 @@ defmodule TempoDB.Buffer do
   def packed(table, query, place) do
     columns = {query.tags, query.fields}
     Native.buffer_packed(table, long(query), columns, query.wanted, place)
+  end
+
+  @doc """
+  As `columns/3`, but returns `{count, {times, seqs}, tags, fields}` for `TempoDB.Storage.Vortex.from_packed/2`. `fields` of
+  the query has the type of each too.
+  """
+  def table(table, query, place) do
+    columns = {query.tags, query.fields}
+    Native.buffer_table(table, long(query), columns, query.wanted, place)
+  end
+
+  @doc "How many rows a query has, whatever its `count` is."
+  def count(table, query) do
+    query = Map.merge(query, %{tags: [], fields: [], count: @longest_count})
+    count_from(table, query, start(query), 0)
+  end
+
+  defp count_from(_, _, :done, sum), do: sum
+
+  defp count_from(table, query, place, sum) do
+    {{count, _}, next} = sizes(table, query, place)
+    count_from(table, query, next, sum + count)
   end
 
   defp long(%{id: id, from: from, to: to, last_seq: last_seq} = query),
@@ -246,6 +269,23 @@ defmodule TempoDB.Buffer do
       query.stats,
       before
     )
+  end
+
+  @doc """
+  Calls a function with a source for `increases/5` that has the rows of `{count, times, seqs, tags, fields}`, with a list for
+  each column. They must be in order of time and sequence, and the fields numbers of the given types. The place of
+  a column is that in the lists.
+  """
+  def with_rows({_, times, seqs, tags, fields}, id, types, fun) do
+    table = Native.buffer_new()
+
+    try do
+      :ok = Native.buffer_fill(table, id, types, {times, seqs, tags, fields})
+      # Sequences do not rise here, so there is no moment to look at.
+      fun.({table, @longest})
+    after
+      Native.buffer_delete(table)
+    end
   end
 
   @doc """

@@ -132,6 +132,45 @@ defmodule TempoDB.Merge do
     ArgumentError -> {:error, :closed}
   end
 
+  @doc """
+  The rows of a buffer as tables of Vortex with the columns of a schema, which are those of the view. Returns
+  `{:ok, tables, rows, bytes}`, or `:too_large` for more than the limits.
+  """
+  def memory_tables(snapshot, {table, _} = source, filter, view, schema, rows, bytes) do
+    query = columns_query(snapshot, source, filter, view, :asc)
+    query = %{query | fields: Enum.zip(query.fields, view.types), count: rows + 1}
+    memory_tables(table, query, Buffer.start(query), schema, {[], 0, 0}, {rows, bytes})
+  rescue
+    # The table goes when the instance stops.
+    ArgumentError -> {:error, :closed}
+  end
+
+  defp memory_tables(_, _, :done, _, {tables, rows, bytes}, _), do: {:ok, tables, rows, bytes}
+
+  defp memory_tables(
+         table,
+         query,
+         place,
+         schema,
+         {tables, rows, bytes} = done,
+         {max, max_bytes} = most
+       ) do
+    case Buffer.table(table, query, place) do
+      {{0, _, _, _}, next} ->
+        memory_tables(table, query, next, schema, done, most)
+
+      {{count, _, _, _} = packed, next} ->
+        with {:ok, made} <- Adapter.from_packed(packed, schema) do
+          bytes = bytes + Adapter.bytes(made)
+          rows = rows + count
+
+          if rows > max or bytes > max_bytes,
+            do: :too_large,
+            else: memory_tables(table, query, next, schema, {[made | tables], rows, bytes}, most)
+        end
+    end
+  end
+
   # The places of all columns of the view too.
   defp columns_query(snapshot, {_, last_seq}, filter, view, order) do
     places = &Enum.map(&1, fn {_, place} -> place end)
@@ -492,9 +531,10 @@ defmodule TempoDB.Merge do
   defp terms(%{columns?: true} = read, {:ok, table}), do: Adapter.columns(table, read.view)
   defp terms(read, {:ok, table}), do: Adapter.rows(table, read.view)
 
-  defp backwards(rows) when is_list(rows), do: Enum.reverse(rows)
+  @doc false
+  def backwards(rows) when is_list(rows), do: Enum.reverse(rows)
 
-  defp backwards({count, times, seqs, tags, fields}) do
+  def backwards({count, times, seqs, tags, fields}) do
     back = &Enum.reverse/1
     {count, back.(times), back.(seqs), Enum.map(tags, back), Enum.map(fields, back)}
   end

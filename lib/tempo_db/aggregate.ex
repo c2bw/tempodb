@@ -9,14 +9,6 @@ defmodule TempoDB.Aggregate do
 
   # A part of a file that is read on its own has about this many points or more.
   @part_rows 20_000
-  # From about so many points on, increases are followed within Vortex.
-  @follow_rows 10_000
-  # Each window of a series is a term then, so with fewer points in it than this, rows are as fast or faster.
-  @follow_each 4
-  # So many values a tag is taken to have, if the manifest does not have them because they are many.
-  @many_values 1_000
-  # Without an interval, they are followed in windows of this length.
-  @hour 3_600_000_000
 
   @doc "Returns `{:ok, rows}` with the public rows of a plan, or an error."
   def run(snapshot, plan, view) do
@@ -102,8 +94,8 @@ defmodule TempoDB.Aggregate do
   end
 
   # Adds the points of a filter in their order. Parts have the last values of each series, so this can go on from any others
-  # that end before. Files and memory that share no times are added one after the other. Vortex follows the points
-  # of files if they are many, and all else goes row by row.
+  # that end before. Files and memory that share no times are added one after the other, in the native library if there are
+  # many points, and else row by row.
   defp add_points(snapshot, filter, plan, view, stats, max, parts) do
     with {:ok, groups} <- Columns.groups(snapshot, filter, :asc) do
       Enum.reduce_while(groups, {:ok, parts}, fn sources, {:ok, parts} ->
@@ -115,8 +107,8 @@ defmodule TempoDB.Aggregate do
               [{:memory, source}] = sources
               follow_memory(snapshot, source, filter, plan, view, stats, max, parts)
 
-            followed?(snapshot, sources, segments, filter, plan, stats) ->
-              add_followed(snapshot, segments, filter, plan, view, stats, max, parts)
+            native?(snapshot, sources, segments, filter) ->
+              follow_columns(snapshot, sources, filter, plan, view, stats, max, parts)
 
             true ->
               %{snapshot | tables: for({:memory, table} <- sources, do: table)}
@@ -132,6 +124,37 @@ defmodule TempoDB.Aggregate do
   # What `fold/4` makes of the rows of one table. They go on from the last values of each series and from the last window
   # of the parts, which are all before them.
   defp follow_memory(snapshot, source, filter, plan, view, stats, max, parts) do
+    follow_rows(snapshot, source, filter, plan, view, stats, max, parts)
+  rescue
+    # The table goes when the instance stops.
+    ArgumentError -> {:error, :closed}
+  end
+
+  # The same for any sources with many rows, a batch of columns at a time.
+  defp follow_columns(snapshot, sources, filter, plan, view, stats, max, parts) do
+    in_batch = fn columns -> Enum.with_index(columns, fn {name, _}, n -> {name, n} end) end
+    placed = %{view | tags: in_batch.(view.tags), fields: in_batch.(view.fields)}
+    # The rows are those that the filter wants.
+    all = %{filter | tags: []}
+
+    Columns.fold_group(sources, snapshot, %{plan | order: :asc}, filter, view, parts, fn
+      {0, _, _, _, _}, parts ->
+        {:ok, parts}
+
+      batch, parts ->
+        Buffer.with_rows(batch, snapshot.schema.id, view.types, fn source ->
+          follow_rows(snapshot, source, all, plan, placed, stats, max, parts)
+        end)
+    end)
+  end
+
+  # Fewer rows are as fast one by one.
+  defp native?(snapshot, sources, segments, filter) do
+    length(segments) <= snapshot.options.max_open_segments and
+      Columns.many?(Columns.rows_in(sources, filter))
+  end
+
+  defp follow_rows(snapshot, source, filter, plan, view, stats, max, parts) do
     size = length(plan.group_by)
     series = Enum.map(view.tags, &elem(&1, 1))
     lasts = for {{:last, tags}, values} <- parts, do: {tags, values}
@@ -174,78 +197,6 @@ defmodule TempoDB.Aggregate do
 
       :too_many ->
         too_many(2 * max)
-    end
-  rescue
-    # The table goes when the instance stops.
-    ArgumentError -> {:error, :closed}
-  end
-
-  # Other sums would need the points a second time. Too many files are an error of the merge.
-  defp followed?(snapshot, sources, segments, filter, plan, stats) do
-    if stats -- [:count, :increase] == [] and length(segments) == length(sources) and
-         length(segments) <= snapshot.options.max_open_segments do
-      rows =
-        segments |> Enum.map(&Rollup.rows_between(&1, filter.from, filter.to)) |> Enum.sum()
-
-      from = max(filter.from, segments |> Enum.map(& &1.min_ts) |> Enum.min())
-      to = min(filter.to, (segments |> Enum.map(& &1.max_ts) |> Enum.max()) + 1)
-      windows = div(to - from, plan.interval || @hour) + 1
-      series = segments |> Enum.map(&series/1) |> Enum.max()
-      rows >= @follow_rows and rows >= @follow_each * windows * series
-    else
-      false
-    end
-  end
-
-  # At least so many series are in a file. A wanted tag leaves out as many of the points as of the series.
-  defp series(%{tag_sets: sets}),
-    do: sets |> Enum.map(&if(&1, do: length(&1), else: @many_values)) |> Enum.max(fn -> 1 end)
-
-  # In another process, whose end frees the native memory of the points. The caller may live long after this.
-  defp add_followed(snapshot, segments, filter, plan, view, stats, max, parts) do
-    names = Enum.map(view.fields, &elem(&1, 0))
-
-    how = %{
-      schema: %{
-        snapshot.schema
-        | tags: Enum.map(view.tags, &elem(&1, 0)),
-          fields: Enum.zip(names, view.types)
-      },
-      window: plan.interval || @hour,
-      tags: filter.tags,
-      after_seq: filter.after_seq
-    }
-
-    snapshot = %{snapshot | tables: []}
-
-    {result, counters} =
-      fn ->
-        Snapshot.apart(snapshot, fn ->
-          try do
-            {:ok, Rollup.follow(snapshot, segments, how, filter.from, filter.to)}
-          catch
-            {:rollup, error} -> error
-            {:merge, error} -> error
-          end
-        end)
-      end
-      |> Task.async()
-      |> Task.await(:infinity)
-
-    Snapshot.add_counters(snapshot, counters)
-
-    with {:ok, found} <- result do
-      add = add_summed(plan, view, stats, max)
-
-      {:ok,
-       found
-       |> Enum.sort_by(fn {{window, _}, _} -> window end)
-       |> Enum.reduce(parts, fn {{window, tags}, {_, _, ends}}, parts ->
-         fields =
-           for {count, first, last, rise} <- ends, do: [count, nil, nil, nil, first, last, rise]
-
-         add.(window, tags, fields, parts)
-       end)}
     end
   end
 

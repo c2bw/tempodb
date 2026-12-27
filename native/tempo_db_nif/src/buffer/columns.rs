@@ -209,3 +209,61 @@ fn buffer_packed<'a>(
     let columns = (columns.0, fields);
     answer(env, packed(env, &buffer, query, columns, wanted, place))
 }
+
+/// Returns `{{count, {times, seqs}, tags, fields}, place}` with packed columns, `{data, offsets, validity}`, as `buffer_pack`
+/// does, but only those for the places of tags, and of fields with their types.
+#[rustler::nif(schedule = "DirtyCpu")]
+fn buffer_table<'a>(
+    env: Env<'a>,
+    buffer: ResourceArc<Buffer>,
+    query: Query,
+    columns: (Vec<usize>, Vec<(usize, Atom)>),
+    wanted: Vec<(usize, Binary)>,
+    place: (i64, i64),
+) -> NifResult<Term<'a>> {
+    let (tags, fields) = columns;
+    let fields = fields.into_iter();
+    let fields = fields
+        .map(|(place, kind)| Ok((place, kind_of(kind).map_err(|_| Error::BadArg)?)))
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    let table = || {
+        let (mut times, mut seqs): (Vec<u8>, Vec<u8>) = Default::default();
+        let mut tag_columns: Vec<Column> = tags.iter().map(|_| Column::new(true)).collect();
+        let mut field_columns: Vec<Column> = fields
+            .iter()
+            .map(|(_, kind)| Column::new(matches!(kind, Type::Text)))
+            .collect();
+
+        let place = walk(&buffer, query, &wanted, place, true, |bucket, picked| {
+            let rows = || picked.iter().map(|&at| at as usize);
+            times.extend(rows().flat_map(|at| bucket.times[at].to_ne_bytes()));
+            seqs.extend(rows().flat_map(|at| bucket.seqs[at].to_ne_bytes()));
+            buffer.with_table(true, |table| {
+                for (column, &tag) in tag_columns.iter_mut().zip(&tags) {
+                    // A bucket can be older than a tag.
+                    let all = bucket.tags.get(tag);
+                    for at in rows() {
+                        let number = all.map_or(NONE, |all| all[at]);
+                        let name =
+                            (number != NONE).then(|| &*table.dictionary.names[number as usize]);
+                        column.push_text(name)?;
+                    }
+                }
+                Ok(())
+            })??;
+            for (column, &(field, kind)) in field_columns.iter_mut().zip(&fields) {
+                column.extend(bucket.fields.get(field), kind, picked)?;
+            }
+            Ok(())
+        })?;
+        let terms = |columns: &[Column]| -> Vec<Term<'a>> {
+            columns.iter().map(|column| column.term(env)).collect()
+        };
+        let keys = (binary(env, &times), binary(env, &seqs));
+        let columns = (terms(&tag_columns), terms(&field_columns));
+        let table = (times.len() / 8, keys, columns.0, columns.1);
+        Ok((table, next(env, place)).encode(env))
+    };
+    answer(env, table())
+}
