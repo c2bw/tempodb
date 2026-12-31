@@ -4,7 +4,7 @@ defmodule TempoDB.Aggregate do
   # here, and the parts are added up. A part is, for each field, the map
   # `%{count, sum, min, max, increase}` with the entries that are wanted.
 
-  alias TempoDB.{Buffer, Columns, Merge, Plan, Rollup, Schema, Snapshot}
+  alias TempoDB.{Buffer, Columns, Merge, Plan, Rollup, Room, Schema, Snapshot}
   alias TempoDB.Storage.Vortex, as: Adapter
 
   # A part of a file that is read on its own has about this many points or more.
@@ -56,10 +56,31 @@ defmodule TempoDB.Aggregate do
     stats = stats(plan.aggregates)
     max = snapshot.options.max_result_points
 
-    case parts(snapshot, plan, view, rollup, stats, max, true) do
-      {:ok, {:direct, chunks, parts}} -> {:ok, finish_direct(chunks, parts, plan, view)}
-      {:ok, parts} -> {:ok, finish(parts, plan, view)}
-      error -> error
+    Room.with_room(words(snapshot, plan, view, rollup), fn ->
+      case parts(snapshot, plan, view, rollup, stats, max, true) do
+        {:ok, {:direct, chunks, parts}} -> {:ok, finish_direct(chunks, parts, plan, view)}
+        {:ok, parts} -> {:ok, finish(parts, plan, view)}
+        error -> error
+      end
+    end)
+  end
+
+  # Room for the rows and all that is made on the way to them: for each a map with a time and tags, and for each value its
+  # place in some columns and maps. Only charts have so many rows.
+  defp words(_, %{interval: nil}, _, _), do: 0
+
+  defp words(snapshot, plan, view, rollup) do
+    {first, last} = span(snapshot, plan, rollup) || {0, 0}
+    # As if each series had a point in each window.
+    rows = (div(last - first, plan.interval) + 1) * series(snapshot, plan, view, rollup)
+
+    if Columns.many?(rows) do
+      points = Columns.expected(snapshot, %{plan | limit: nil}, view)
+      summed = for t <- tables(snapshot, rollup), t.max_ts >= first, t.min_ts <= last, do: t.rows
+      rows = Enum.min([rows, points + Enum.sum(summed), snapshot.options.max_result_points])
+      rows * 2 * (16 + length(view.fields) * (6 + 12 * length(plan.aggregates)))
+    else
+      0
     end
   end
 

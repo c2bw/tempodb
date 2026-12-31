@@ -118,7 +118,8 @@ any is read. Only the others go through a map to be added up. So every window is
 digits of float sums do not depend on the machine or its load.
 
 For a chart in order of time, the windows of one file only also stay in columns, as Vortex returns them in their order,
-until they become rows. Points in memory that a rollup does not have yet leave all but the windows they share with it as they are.
+until they become rows. Points in memory that a rollup does not have yet leave all but the windows they share with it as they are. The caller gets a heap at once in which
+all of this fits, as for many points. The estimate goes by the windows, the sets of tag values and the points there are.
 
 **With a limit**, the windows at the end that comes first are read on their own, about as many as the sets of tag values
 say are enough. If they have too few rows, 16 times as many are, and then the whole range. Each of the two is only tried if it is
