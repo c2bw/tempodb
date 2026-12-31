@@ -72,7 +72,10 @@ defmodule TempoDB.Aggregate do
       |> Enum.filter(&(&1.max_ts >= low and &1.min_ts < summed))
       |> Enum.reject(&Snapshot.excludes?(snapshot, &1, plan.tags))
 
-    names = view.fields |> Enum.map(&elem(&1, 0)) |> Rollup.ordered()
+    # Only what is asked for, and what joins a window to the next one.
+    read = Enum.filter([:count, :sum, :min, :max], &(&1 in stats)) ++ [:first, :last, :rise]
+    names = Enum.map(view.fields, &elem(&1, 0))
+    names = for columns <- Rollup.measures(names, read), {_, _, name} <- columns, do: name
     rows = Plan.view(Rollup.schema(snapshot.schema), Enum.map(view.tags, &elem(&1, 0)), names)
     filter = %{visible | from: low, to: summed}
 
@@ -80,7 +83,7 @@ defmodule TempoDB.Aggregate do
          {:ok, parts} <-
            %{snapshot | tables: []}
            |> Merge.new(tables, filter, rows)
-           |> fold_merge(parts, fold_summed(plan, view, stats, max)),
+           |> fold_merge(parts, fold_summed(plan, view, stats, max, read)),
          {:ok, parts} <- points.(%{from: summed, to: high}, parts),
          {:ok, parts} <- points.(%{from: Kernel.max(visible.from, high)}, parts) do
       Snapshot.note(snapshot, :rollup, window)
@@ -216,58 +219,72 @@ defmodule TempoDB.Aggregate do
     Enum.min(in_files ++ in_memory, fn -> high end)
   end
 
-  # As `fold/4`, for rows of a rollup.
-  defp fold_summed(plan, view, stats, max) do
-    add = add_summed(plan, view, stats, max)
+  # As `fold/4`, for rows of a rollup, which have the columns `read` of each field. The first is the count, and the last
+  # three are the first value, the last one and the rise.
+  defp fold_summed(plan, view, stats, max, read) do
+    size = length(plan.group_by)
+    width = length(read)
+    places = Enum.map(0..(length(view.fields) - 1)//1, &(&1 * width))
+    nothing = Map.new(stats, &{&1, if(&1 == :count, do: 0)})
+    none = Enum.map(places, fn _ -> nil end)
+    # What becomes a part as it is.
+    kept = for {stat, n} <- Enum.with_index(read), stat in stats, do: {stat, n}
 
     fn rows, parts ->
-      Enum.reduce(rows, parts, fn {{time, _}, tags, columns}, parts ->
-        add.(time, tags, columns |> Tuple.to_list() |> Enum.chunk_every(7), parts)
+      {parts, series} =
+        Enum.reduce(rows, {parts, %{}}, fn {{time, _}, tags, row}, {parts, series} ->
+          window = if plan.interval, do: Rollup.round_down(time, plan.interval), else: 0
+
+          {group, last, parts} =
+            case series do
+              %{^tags => {group, last}} ->
+                {group, last, parts}
+
+              # The place of its last values counts for the limit from the start.
+              _ ->
+                parts = Map.put_new(parts, {:last, tags}, none)
+                {group(tags, size), Map.fetch!(parts, {:last, tags}), parts}
+            end
+
+          {values, last} = summed(places, last, row, width, kept, nothing)
+
+          {add_group({{window, group}, values}, parts, 2 * max),
+           Map.put(series, tags, {group, last})}
+        end)
+
+      # Once for all rows of a series, not for each.
+      Enum.reduce(series, parts, fn {tags, {_, last}}, parts ->
+        %{parts | {:last, tags} => last}
       end)
     end
   end
 
-  # Returns a function that adds what is known of a window of one series, `[count, sum, min, max, first, last, rise]` for
-  # each field.
-  defp add_summed(plan, view, stats, max) do
-    size = length(plan.group_by)
-    nothing = Map.new(stats, &{&1, if(&1 == :count, do: 0)})
-    none = Enum.map(view.fields, fn _ -> nothing end)
+  defp group(tags, size) when tuple_size(tags) == size, do: tags
+  defp group(tags, size), do: tags |> Tuple.to_list() |> Enum.take(size) |> List.to_tuple()
 
-    fn time, tags, fields, parts ->
-      window = if plan.interval, do: Rollup.round_down(time, plan.interval), else: 0
-      group = tags |> Tuple.to_list() |> Enum.take(size) |> List.to_tuple()
-      last = Map.get(parts, {:last, tags}) || Enum.map(view.fields, fn _ -> nil end)
-      values = Enum.zip_with(fields, last, &summed(stats, &1, &2))
+  # The part of each field of a row, and the last values after it.
+  defp summed([], [], _, _, _, _), do: {[], []}
 
-      lasts =
-        Enum.zip_with(fields, last, fn [_, _, _, _, _, new, _], old ->
-          if new == nil, do: old, else: new
-        end)
+  defp summed([at | places], [last | lasts], row, width, kept, nothing) do
+    {parts, new} = summed(places, lasts, row, width, kept, nothing)
+    first = elem(row, at + width - 3)
+    latest = elem(row, at + width - 2)
 
-      parts = Map.put(parts, {:last, tags}, lasts)
+    part =
+      cond do
+        elem(row, at) in [nil, 0] ->
+          nothing
 
-      case parts do
-        %{{^window, ^group} => old} ->
-          %{parts | {window, group} => Enum.zip_with(old, values, &merge/2)}
+        first == nil ->
+          throw(:unknown)
 
-        _ ->
-          insert(parts, {window, group}, Enum.zip_with(none, values, &merge/2), 2 * max)
+        true ->
+          rise = add(increase(first, last), elem(row, at + width - 1))
+          stats = for {stat, n} <- kept, do: {stat, elem(row, at + n)}
+          :maps.from_list([{:increase, rise} | stats])
       end
-    end
-  end
 
-  defp summed(_, [count | _], _) when count in [nil, 0], do: %{count: 0}
-  defp summed(_, [_, _, _, _, nil, _, _], _), do: throw(:unknown)
-
-  defp summed(stats, [count, sum, min, max, first, _, rise], last) do
-    Map.new(stats, fn
-      :count -> {:count, count}
-      :sum -> {:sum, sum}
-      :min -> {:min, min}
-      :max -> {:max, max}
-      :increase -> {:increase, add(increase(first, last), rise)}
-    end)
+    {[part | parts], [if(latest == nil, do: last, else: latest) | new]}
   end
 
   @doc false
@@ -706,11 +723,7 @@ defmodule TempoDB.Aggregate do
         window =
           if plan.interval, do: Integer.floor_div(time, plan.interval) * plan.interval, else: 0
 
-        group =
-          if tuple_size(tags) == size,
-            do: tags,
-            else: tags |> Tuple.to_list() |> Enum.take(size) |> List.to_tuple()
-
+        group = group(tags, size)
         fields = Tuple.to_list(fields)
         key = {window, group}
         old = Map.get(parts, key)
