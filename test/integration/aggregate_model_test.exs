@@ -211,4 +211,68 @@ defmodule TempoDB.AggregateModelTest do
     check.()
     :ok = TempoDB.close(db)
   end
+
+  describe "a limit" do
+    defp daily(days, tags),
+      do: for(day <- days, n <- 0..9, do: {"m", @start + day * @day + n * @minute, tags, %{n: n}})
+
+    test "reads only the files at the end that comes first", %{tmp_dir: dir} do
+      {:ok, db} = TempoDB.open(dir, maintenance: :manual, max_result_points: 150)
+      points = daily(0..39, %{host: "a"}) ++ daily([20], %{host: "rare"})
+      :ok = TempoDB.write_batch(db, Reference.entries(points))
+      :ok = TempoDB.flush(db)
+      {:ok, %{segments: files}} = TempoDB.info(db)
+      assert files >= 40
+
+      for order <- [:asc, :desc], limit <- [1, 5, 10] do
+        question = [aggregate: [:sum, :mean], select: [:n], interval: {:minutes, 1}]
+        question = question ++ [order: order, limit: limit]
+        wanted = Reference.query(points, "m", question)
+        assert {:ok, ^wanted, %{segments_opened: opened}} = Reader.all(db, "m", question)
+        assert opened <= 4
+      end
+
+      # The same without a limit has too many rows.
+      assert {:error, {:result_too_large, _}} =
+               TempoDB.query(db, "m", aggregate: :sum, interval: {:minutes, 1})
+
+      :ok = TempoDB.close(db)
+    end
+
+    test "of more rows than are near the end reads all of them", %{tmp_dir: dir} do
+      {:ok, db} = open(dir, [])
+      points = daily(0..39, %{host: "a"}) ++ daily([20], %{host: "rare"})
+      :ok = TempoDB.write_batch(db, Reference.entries(points))
+      :ok = TempoDB.flush(db)
+
+      for order <- [:asc, :desc], limit <- [15, 399, 400, 401] do
+        question = [aggregate: :sum, select: [:n], interval: {:minutes, 1}, order: order]
+        question = [limit: limit] ++ question
+        wanted = Reference.query(points, "m", question)
+        assert {:ok, ^wanted, %{rows_read: rows}} = Reader.all(db, "m", question)
+        # Not much more than once.
+        assert rows <= 500
+
+        # Of a series that is far from both ends.
+        question = [tags: %{host: "rare"}] ++ question
+        assert {:ok, Reference.query(points, "m", question)} == TempoDB.query(db, "m", question)
+      end
+
+      :ok = TempoDB.close(db)
+    end
+
+    test "takes the same rollup as the whole range", %{tmp_dir: dir} do
+      rollups = [{"m", {:minutes, 5}}, {"m", {:hours, 1}, retention: {:days, 3}}]
+      {:ok, db} = open(dir, rollups)
+      now = System.os_time(:microsecond)
+      points = for n <- 0..479, do: {"m", now - n * @hour, %{host: "a"}, %{n: n}}
+      :ok = TempoDB.write_batch(db, Reference.entries(points))
+      :ok = TempoDB.maintain(db)
+      question = [aggregate: :sum, select: [:n], interval: {:hours, 1}, order: :desc]
+      {:ok, whole, %{rollup: 300_000_000}} = Reader.all(db, "m", question)
+      {:ok, rows, %{rollup: 300_000_000}} = Reader.all(db, "m", [limit: 5] ++ question)
+      assert rows == Enum.take(whole, 5)
+      :ok = TempoDB.close(db)
+    end
+  end
 end

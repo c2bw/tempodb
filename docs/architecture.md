@@ -120,6 +120,12 @@ digits of float sums do not depend on the machine or its load.
 For a chart in order of time, the windows of one file only also stay in columns, as Vortex returns them in their order,
 until they become rows. Points in memory that a rollup does not have yet leave all but the windows they share with it as they are.
 
+**With a limit**, the windows at the end that comes first are read on their own, about as many as the sets of tag values
+say are enough. If they have too few rows, 16 times as many are, and then the whole range. Each of the two is only tried if it is
+at most a quarter of the time that the data spans, so little is read twice where points are rare. The rollup is the one that the whole range
+would take. A limit thus also avoids `:result_too_large` for windows that nobody sees. Increases still read everything, as
+the last point before a window can be anywhere.
+
 A query uses as many processes as Vortex has threads, divided by the queries that run when it starts,
 and never more than `:max_open_segments`. We first split every query fully. With 60 callers that was
 up to 21% slower than no splitting at all, because all threads were busy anyway.

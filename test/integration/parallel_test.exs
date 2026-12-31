@@ -54,7 +54,7 @@ defmodule TempoDB.ParallelTest do
     for options <- [
           [aggregate: [:mean, :sum, :count, :min, :max], group_by: [:host]],
           [aggregate: :mean, interval: {:days, 5}, group_by: [:host]],
-          [aggregate: :sum, interval: {:hours, 1}, order: :desc, limit: 3]
+          [aggregate: :sum, interval: {:hours, 1}, order: :desc]
         ] do
       {{:ok, found}, pids} = readers(fn -> TempoDB.query(db, "m", options) end)
       assert length(pids) == @days

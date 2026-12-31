@@ -47,6 +47,10 @@ defmodule TempoDB.Query do
 
   Points are first restricted to the range, so windows at its ends may be partly covered.
 
+  With `:limit` and `:interval`, the windows at the end that comes first are read, and more of the range only if they have
+  too few rows. So such a query can succeed over a range that has more windows than `:max_result_points`. This is not so
+  for `:increase`.
+
     * `:count` - how many values are not `nil`. The others are `nil` when that is zero.
     * `:sum` - exact for integers, of any size. A sum of floats may differ in its last digits
       with the way that points are spread over files. One beyond the floats is the error

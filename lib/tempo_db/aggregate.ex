@@ -12,16 +12,96 @@ defmodule TempoDB.Aggregate do
 
   @doc "Returns `{:ok, rows}` with the public rows of a plan, or an error."
   def run(snapshot, plan, view) do
+    rollup = Rollup.choose(snapshot.rollups, plan, view)
+
+    with :more <- first_windows(snapshot, plan, view, rollup),
+         do: range(snapshot, plan, view, rollup)
+  catch
+    {:aggregate, error} -> {:error, error}
+  end
+
+  # With a limit, the windows at the end that comes first may do. It is looked at twice at most, and then only at small
+  # parts of the whole, as there may be few rows in many windows. A rollup is chosen for the whole, since one that begins
+  # later could show other points. An increase needs the last point before a window, however old it is.
+  defp first_windows(snapshot, %{limit: limit, interval: interval} = plan, view, rollup)
+       when limit != nil and interval != nil do
+    # Without anything there, no part is small.
+    {first, last} = span(snapshot, plan, rollup) || {0, 0}
+    enough = div(limit, series(snapshot, plan, view, rollup)) + 2
+
+    if :increase in plan.aggregates do
+      :more
+    else
+      Enum.find_value([enough, 16 * enough], :more, fn windows ->
+        length = windows * interval
+
+        part =
+          if plan.order == :asc,
+            do: %{plan | to: min(plan.to, Rollup.round_down(first, interval) + length)},
+            else: %{plan | from: max(plan.from, Rollup.round_up(last + 1, interval) - length)}
+
+        if 4 * length <= last - first do
+          case range(snapshot, part, view, rollup) do
+            {:ok, rows} when length(rows) < limit -> nil
+            result -> result
+          end
+        end
+      end)
+    end
+  end
+
+  defp first_windows(_, _, _, _), do: :more
+
+  defp range(snapshot, plan, view, rollup) do
     stats = stats(plan.aggregates)
     max = snapshot.options.max_result_points
 
-    case parts(snapshot, plan, view, stats, max, true) do
+    case parts(snapshot, plan, view, rollup, stats, max, true) do
       {:ok, {:direct, chunks, parts}} -> {:ok, finish_direct(chunks, parts, plan, view)}
       {:ok, parts} -> {:ok, finish(parts, plan, view)}
       error -> error
     end
-  catch
-    {:aggregate, error} -> {:error, error}
+  end
+
+  # Between which times a plan can find something, or nil.
+  defp span(snapshot, plan, rollup) do
+    files = for s <- snapshot.segments, do: {s.min_ts, s.max_ts}
+    sums = for t <- tables(snapshot, rollup), do: {t.min_ts, t.max_ts + rollup.window - 1}
+
+    memory =
+      for {table, _} <- snapshot.tables,
+          span = Buffer.span(table, snapshot.schema.id, plan.from, plan.to),
+          do: span
+
+    spans =
+      for {first, last} <- files ++ sums ++ memory, first < plan.to, last >= plan.from do
+        {max(first, plan.from), min(last, plan.to - 1)}
+      end
+
+    if spans != [] do
+      {firsts, lasts} = Enum.unzip(spans)
+      {Enum.min(firsts), Enum.max(lasts)}
+    end
+  rescue
+    # The tables go when the instance stops. Whoever reads next finds out.
+    ArgumentError -> nil
+  end
+
+  defp tables(_, nil), do: []
+  defp tables(snapshot, rollup), do: snapshot |> index() |> Rollup.tables([rollup])
+
+  defp index(snapshot),
+    do: Map.get(snapshot, :rollup_index) || Rollup.index(snapshot.rollup_files)
+
+  # At least how many groups there are, as far as the sets of tag values tell.
+  defp series(snapshot, plan, view, rollup) do
+    places = for name <- plan.group_by -- Enum.map(plan.tags, &elem(&1, 0)), do: view.tag_at[name]
+
+    for s <- tables(snapshot, rollup) ++ snapshot.segments,
+        at <- places,
+        set = Enum.at(s.tag_sets, at),
+        reduce: 1,
+        do: (most -> max(most, length(set)))
   end
 
   # What has to be known of each window for the aggregates asked for.
@@ -32,18 +112,16 @@ defmodule TempoDB.Aggregate do
   end
 
   # Increases depend on the order of the points, over all files.
-  defp parts(snapshot, plan, view, [_ | _] = stats, max, direct?) do
+  defp parts(snapshot, plan, view, rollup, [_ | _] = stats, max, direct?) do
     visible = plan |> Plan.after_floor(snapshot.floor) |> Plan.filter()
 
     cond do
       :increase in stats ->
-        rollup = Rollup.choose(snapshot.rollups, plan, view)
-
         with :unknown <- increases(snapshot, rollup, plan, view, stats, max, visible) do
           add_points(snapshot, visible, plan, view, stats, max, %{})
         end
 
-      rollup = Rollup.choose(snapshot.rollups, plan, view) ->
+      rollup ->
         Snapshot.note(snapshot, :rollup, rollup.window)
         with_rollup(snapshot, rollup, plan, view, stats, max, visible, direct?)
 
@@ -60,7 +138,7 @@ defmodule TempoDB.Aggregate do
 
   defp increases(snapshot, rollup, plan, view, stats, max, visible) do
     %{window: window, floor: floor} = rollup
-    index = Map.get(snapshot, :rollup_index) || Rollup.index(snapshot.rollup_files)
+    index = index(snapshot)
     low = Rollup.round_up(Kernel.max(plan.from, floor), window)
     high = Rollup.round_down(plan.to, window)
     summed = min(high, Rollup.round_down(first_newer(snapshot, rollup, index, low, high), window))
@@ -308,7 +386,7 @@ defmodule TempoDB.Aggregate do
       %{visible | from: Kernel.max(visible.from, high)}
     ]
 
-    index = Map.get(snapshot, :rollup_index) || Rollup.index(snapshot.rollup_files)
+    index = index(snapshot)
     summed = index |> Rollup.tables([rollup]) |> Enum.sort_by(& &1.min_ts)
 
     newer =
