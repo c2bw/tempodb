@@ -28,6 +28,8 @@ defmodule TempoDB.Coordinator do
   # A group of writes takes no more along once its frames have this size.
   @group_bytes 1024 * 1024
   @first_time Plan.first_time()
+  # In words. Below twice of this it is not worth a collection.
+  @small_heap 1024 * 1024
   # Where the rows begin in a payload with no new schemas.
   @no_schemas 2
 
@@ -132,6 +134,7 @@ defmodule TempoDB.Coordinator do
       epoch: 0,
       # The rows of the last publication, see TempoDB.Catalog.
       published: %{},
+      live_heap: 0,
       lent: lent,
       buffered: buffered,
       seq_ref: seq_ref,
@@ -787,8 +790,7 @@ defmodule TempoDB.Coordinator do
         Enum.each(done, fn {from, _} -> GenServer.reply(from, :ok) end)
         Checkpoint.clean(state.disk, state.root, job)
         send(self(), :maintain)
-        :erlang.garbage_collect()
-        {:ok, %{state | waiters: waiting} |> reclaim_logs() |> maybe_flush()}
+        {:ok, %{state | waiters: waiting} |> reclaim_logs() |> collect() |> maybe_flush()}
 
       {:error, reason} ->
         {:ok, flush_failed(state, reason, staged)}
@@ -797,6 +799,19 @@ defmodule TempoDB.Coordinator do
         stop
     end
   end
+
+  # No write goes on during a full collection, which takes longer the more files there are. So there is none until the
+  # heap has grown to twice of what the last one left. Points are not on it, see `Buffer.delete/1`.
+  defp collect(state) do
+    if heap() > 2 * max(state.live_heap, @small_heap) do
+      :erlang.garbage_collect()
+      %{state | live_heap: heap()}
+    else
+      state
+    end
+  end
+
+  defp heap, do: self() |> Process.info(:total_heap_size) |> elem(1)
 
   # Makes a manifest the current one, on disk and then for new readers.
   # `settle` changes the state in the same step.
