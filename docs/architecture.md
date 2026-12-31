@@ -230,6 +230,11 @@ table per month. That is safe only while no rollup is stale: then a table with e
 says so for all of its days, also those without points. A late point in an old month means that its whole table
 is written anew. That is why such a table is small, and why the two newest days, where most points come, stay apart.
 
+Of a table that is written anew, only the windows between the first and the last new point are worked out. The others go from the
+old file to the new one as columns, up to 8,192 rows at a time, and only get other row numbers. With 100 hosts and windows of a
+minute, a day has 144,000 of them, and a refresh in the evening takes 0.4 to 0.5 s in place of 1.6 to 1.9 s. A small table that
+may get more than 16,384 rows by the refresh is still copied row by row, as its rows are counted first.
+
 Integer sums are exact beyond 64 bits. Float sums depend on the order of adding in their last
 digits, which the layout of files decides.
 

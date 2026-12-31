@@ -35,6 +35,8 @@ defmodule TempoDB.Rollup do
   @files_per_job 128
   @chunk_rows 8192
   @chunk_bytes 4 * 1024 * 1024
+  # So many are read at once where rows are very large.
+  @large_rows 256
   @max_groups 1_000_000
 
   @doc "The columns of a rollup file, given the schema of the points. New ones go to the end."
@@ -333,9 +335,12 @@ defmodule TempoDB.Rollup do
       for {rollup, old, raw} <- work do
         id = rollup.measurement_id
         schema = Map.fetch!(current, id)
-        source = %{source | schemas: Map.fetch!(source.schemas, id)} |> Map.put(:tables, [])
-        few? = old |> Enum.map(& &1.rows) |> Enum.sum() |> Pack.few?()
-        small? = old |> Enum.map(& &1.bytes) |> Enum.sum() |> Pack.small?()
+        size = size(old, raw)
+
+        source =
+          %{source | schemas: Map.fetch!(source.schemas, id)}
+          |> Map.merge(%{tables: [], columns?: size != :unknown})
+
         month = Segment.month(hd(old ++ raw).min_ts)
 
         %{
@@ -343,15 +348,27 @@ defmodule TempoDB.Rollup do
           schema: schema(schema),
           day: month,
           rollup: {rollup, covered},
-          size: if(few? and small?, do: :unknown, else: :large),
+          size: size,
           check: &check(&1, old, raw),
-          read: fn write ->
-            write.(rows(source, rollup, old, raw, schema, hook?))
-          end
+          read: &rows(source, rollup, old, raw, schema, hook?, &1)
         }
       end
 
     Tables.write(to, tables)
+  end
+
+  # A new row has at least one point, so often it is certain that there are few. If not, `TempoDB.Storage.Tables` counts
+  # them, and needs them as lists.
+  defp size(old, raw) do
+    [rows, bytes, points] =
+      for {tables, key} <- [{old, :rows}, {old, :bytes}, {raw, :rows}],
+          do: tables |> Enum.map(&Map.fetch!(&1, key)) |> Enum.sum()
+
+    cond do
+      not (Pack.few?(rows) and Pack.small?(bytes)) -> :large
+      Pack.few?(rows + points) -> :small
+      true -> :unknown
+    end
   end
 
   # Combining loses nothing. What a refresh makes of late points is not known before.
@@ -367,84 +384,100 @@ defmodule TempoDB.Rollup do
   defp check(_, _, _), do: :ok
 
   # Days with newer points are summed up, and those between them are copied.
-  defp rows(source, rollup, [], raw, schema, false) do
+  defp rows(source, rollup, old, raw, schema, one_by_one?, write) do
     days = raw |> Enum.map(& &1.day) |> Enum.uniq() |> Enum.sort()
 
-    if length(days) > 1 do
-      by_day = Enum.group_by(raw, & &1.day)
-      concurrency = min(length(days), Adapter.parallel(1))
-
-      days
-      |> Task.async_stream(
-        fn day ->
-          try do
-            Snapshot.with_local(source, concurrency, fn snapshot ->
-              {:ok, sum_day(snapshot, rollup, day, nil, Map.fetch!(by_day, day), schema)}
-            end)
-          catch
-            {:rollup, error} -> {:error, error}
-          end
-        end,
-        max_concurrency: concurrency,
-        ordered: true,
-        timeout: :infinity
-      )
-      |> Stream.flat_map(fn
-        {:ok, {:ok, day_rows}} -> day_rows
-        {:ok, {:error, error}} -> throw({:rollup, error})
-      end)
-      |> number_and_chunk()
+    if old == [] and length(days) > 1 and not one_by_one? do
+      source |> days_at_once(rollup, days, raw, schema) |> numbered() |> write.()
     else
-      rows_serial(source, rollup, [], raw, schema)
+      Snapshot.with_local(source, 1, fn snapshot ->
+        {parts, last} =
+          Enum.map_reduce(days, Plan.first_time(), fn day, copied ->
+            {from, to} = Segment.day_range(day)
+            {[{:copy, copied, from}, {:sum, day}], to}
+          end)
+
+        (Enum.concat(parts) ++ [{:copy, last, Plan.after_last()}])
+        |> Stream.flat_map(fn
+          {:copy, from, to} -> copy(snapshot, old, from, to, schema)
+          {:sum, day} -> sum_day(snapshot, rollup, day, List.first(old), raw, schema)
+        end)
+        |> numbered()
+        |> write.()
+      end)
     end
   end
 
-  defp rows(source, rollup, old, raw, schema, _hook?),
-    do: rows_serial(source, rollup, old, raw, schema)
+  defp days_at_once(source, rollup, days, raw, schema) do
+    by_day = Enum.group_by(raw, & &1.day)
+    concurrency = min(length(days), Adapter.parallel(1))
 
-  defp rows_serial(source, rollup, old, raw, schema) do
-    Stream.resource(
-      fn -> nil end,
-      fn
-        nil ->
-          rows =
-            Snapshot.with_local(source, 1, fn snapshot ->
-              days = raw |> Enum.map(& &1.day) |> Enum.uniq() |> Enum.sort()
-
-              {parts, last} =
-                Enum.map_reduce(days, Plan.first_time(), fn day, copied ->
-                  {from, to} = Segment.day_range(day)
-                  {[{:copy, copied, from}, {:sum, day}], to}
-                end)
-
-              (Enum.concat(parts) ++ [{:copy, last, Plan.after_last()}])
-              |> Stream.flat_map(fn
-                {:copy, from, to} -> copy(snapshot, old, from, to, schema(schema))
-                {:sum, day} -> sum_day(snapshot, rollup, day, List.first(old), raw, schema)
-              end)
-              |> number_and_chunk()
-              |> Enum.to_list()
-            end)
-
-          {rows, :done}
-
-        :done ->
-          {:halt, :done}
+    days
+    |> Task.async_stream(
+      fn day ->
+        try do
+          Snapshot.with_local(source, concurrency, fn snapshot ->
+            {:ok, sum_day(snapshot, rollup, day, nil, Map.fetch!(by_day, day), schema)}
+          end)
+        catch
+          {:rollup, error} -> {:error, error}
+        end
       end,
+      max_concurrency: concurrency,
+      ordered: true,
+      timeout: :infinity
+    )
+    |> Stream.flat_map(fn
+      {:ok, {:ok, day_rows}} -> day_rows
+      {:ok, {:error, error}} -> throw({:rollup, error})
+    end)
+  end
+
+  # Rows and `{:table, table, tag_sets}` in their order, as chunks with `seq` counted through all of them.
+  defp numbered(parts) do
+    chunk = fn rows -> [Enum.reverse(rows)] end
+
+    Stream.transform(
+      parts,
+      fn -> {[], 0, 1} end,
+      fn
+        {:table, table, sets}, {rows, count, next} ->
+          table = table |> Adapter.renumber(next) |> ok!()
+          before = if count > 0, do: chunk.(rows), else: []
+          {before ++ [{:table, table, sets}], {[], 0, next + Adapter.size(table)}}
+
+        {window, tags, values}, {rows, count, next} ->
+          rows = [{{window, next}, tags, values} | rows]
+
+          if count + 1 == @chunk_rows,
+            do: {chunk.(rows), {[], 0, next + 1}},
+            else: {[], {rows, count + 1, next + 1}}
+      end,
+      fn {rows, count, _} = left -> {if(count > 0, do: chunk.(rows), else: []), left} end,
       fn _ -> :ok end
     )
   end
 
-  defp number_and_chunk(stream) do
-    stream
-    |> Stream.with_index(1)
-    |> Stream.map(fn {{window, tags, values}, n} -> {{window, n}, tags, values} end)
-    |> Stream.chunk_every(@chunk_rows)
+  defp ok!({:ok, value}), do: value
+  defp ok!(error), do: throw({:rollup, error})
+
+  # The windows of old tables that start in a range. Those of tables that follow each other are in order.
+  defp copy(snapshot, old, from, to, schema) do
+    old = Enum.filter(old, &(&1.max_ts >= from and &1.min_ts < to))
+
+    cond do
+      from >= to or old == [] ->
+        []
+
+      snapshot.columns? ->
+        Stream.flat_map(old, &copy_columns(snapshot, &1, from, to, schema(schema)))
+
+      true ->
+        copy_rows(snapshot, old, from, to, schema(schema))
+    end
   end
 
-  defp copy(_, [], _, _, _), do: []
-
-  defp copy(snapshot, old, from, to, schema) do
+  defp copy_rows(snapshot, old, from, to, schema) do
     filter = %{from: from, to: to, tags: [], after_seq: 0}
 
     snapshot
@@ -453,6 +486,41 @@ defmodule TempoDB.Rollup do
     |> Merge.chunks(@chunk_rows, @chunk_bytes)
     |> Stream.concat()
     |> Stream.map(fn {{window, _}, tags, values} -> {window, tags, values} end)
+  end
+
+  # No value of these becomes a term, except for the different ones of each tag. That is faster from some hundred rows
+  # on, and not slower for fewer.
+  defp copy_columns(snapshot, table, from, to, schema) do
+    check = &(&1 |> Snapshot.in_segment(snapshot, table) |> ok!())
+
+    Stream.resource(
+      fn ->
+        file = check.(Snapshot.open(snapshot, table))
+        first = if from <= table.min_ts, do: 0, else: check.(Adapter.position(file, from))
+        last = if to > table.max_ts, do: table.rows, else: check.(Adapter.position(file, to))
+        {file, first, last, @chunk_rows}
+      end,
+      fn
+        {_, last, last, _} = done ->
+          {:halt, done}
+
+        {file, first, last, most} ->
+          # Vortex reads whole blocks of so many rows.
+          count = min(most - rem(first, most), last - first)
+
+          case Adapter.table_at(file, schema, first, count) do
+            :too_large ->
+              {[], {file, first, last, @large_rows}}
+
+            result ->
+              found = check.(result)
+              ^count = Adapter.size(found)
+              sets = check.(Adapter.values_of(found, schema.tags))
+              {[{:table, found, sets}], {file, first + count, last, most}}
+          end
+      end,
+      fn {file, _, _, _} -> Snapshot.close(snapshot, file) end
+    )
   end
 
   # Windows before the first new point and behind the last one stay as they are.
@@ -474,7 +542,7 @@ defmodule TempoDB.Rollup do
         {first, last} = {Enum.min_by(newer, & &1.min_ts), Enum.max_by(newer, & &1.max_ts)}
         low = first.min_ts |> round_down(rollup.window) |> max(start) |> min(to)
         high = (last.max_ts + 1) |> round_up(rollup.window) |> max(low) |> min(to)
-        copy = &copy(snapshot, [old], &1, &2, schema(schema))
+        copy = &copy(snapshot, [old], &1, &2, schema)
         sums = sum_windows(snapshot, rollup, old, raw, schema, low, high)
         [copy.(start, low), sums, copy.(high, to)] |> Stream.concat()
     end

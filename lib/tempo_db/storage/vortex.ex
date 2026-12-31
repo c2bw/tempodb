@@ -599,11 +599,7 @@ defmodule TempoDB.Storage.Vortex do
   `{:ok, table, rows, bytes}`, or `:too_large` for more than the limits.
   """
   def table(file, schema, range, max_rows, max_bytes, tags \\ []) do
-    names = MapSet.new(Vortex.schema(file), &elem(&1, 0))
-
-    columns =
-      for {name, type} <- columns(schema),
-          do: {name, if(name in names, do: Expr.col(name), else: Expr.lit(nil, type))}
+    columns = whole(file, schema)
 
     plan =
       case range do
@@ -620,6 +616,50 @@ defmodule TempoDB.Storage.Vortex do
       {:ok, table} -> {:ok, table, Array.length(table), Array.nbytes(table)}
       {:error, %Vortex.Error{code: :resource_limit}} -> :too_large
       error -> translate(error, nil)
+    end
+  end
+
+  # All columns of a schema, with nil for those that the file does not have.
+  defp whole(file, schema) do
+    names = MapSet.new(Vortex.schema(file), &elem(&1, 0))
+
+    for {name, type} <- columns(schema),
+        do: {name, if(name in names, do: Expr.col(name), else: Expr.lit(nil, type))}
+  end
+
+  @doc """
+  All columns of a schema of some rows of a file, as a table for `write/4`, or `:too_large`. Up to 256 rows never are.
+  """
+  def table_at(file, schema, start, count) do
+    file |> Vortex.select(whole(file, schema)) |> Vortex.row_range(start, count) |> few(count)
+  end
+
+  @doc "A table with its `seq` counted from `first` on."
+  def renumber(table, first) do
+    numbers =
+      for n <- first..(first + Array.length(table) - 1)//1, into: <<>>, do: <<n::64-native>>
+
+    with {:ok, seqs} <- Array.from_buffer(numbers, :i64),
+         {:ok, table} <- Array.with_columns(table, [{"seq", seqs}]) do
+      {:ok, table}
+    end
+    |> translate(nil)
+  end
+
+  @doc "The values of some tags in a table, each as from `add_values/2`."
+  def values_of(table, tags) do
+    Enum.reduce_while(tags, {:ok, []}, fn tag, {:ok, done} ->
+      with {:ok, groups} <- Array.group_by(table, ["tag:" <> tag], [], @unbounded),
+           {:ok, values} <- Array.child(groups, "tag:" <> tag),
+           {:ok, values} <- Array.to_list(values, @unbounded) do
+        {:cont, {:ok, [add_values(values, []) | done]}}
+      else
+        error -> {:halt, translate(error, nil)}
+      end
+    end)
+    |> case do
+      {:ok, sets} -> {:ok, Enum.reverse(sets)}
+      error -> error
     end
   end
 
