@@ -1061,15 +1061,9 @@ defmodule TempoDB.Storage.Vortex do
   @doc """
   Aggregates the rows that a filter wants, by window and tags, returning a native `%Vortex.Array{}`
   descriptor that can cross process boundaries with zero copy. Decode in the caller with
-  `decode_group/1`.
+  `decode_group/1`. With `sorted?`, the rows are in the order of windows and tags that terms have.
   """
-  def group(file, filter, interval, group_by, measures, max_groups, apart?) do
-    {apart?, whole?} =
-      case apart? do
-        {a, w} -> {a, w}
-        a -> {a, false}
-      end
-
+  def group(file, filter, interval, group_by, measures, max_groups, {apart?, whole?, sorted?}) do
     names = MapSet.new(Vortex.schema(file), &elem(&1, 0))
 
     keys =
@@ -1106,9 +1100,21 @@ defmodule TempoDB.Storage.Vortex do
         Vortex.group_by(plan, keys, aggregates, options)
       end
 
-    with {:ok, table} <- translate(result, nil) do
+    with {:ok, table} <- result,
+         {:ok, table} <- if(sorted?, do: sort_groups(table, keys), else: {:ok, table}) do
       {:ok, {table, base, interval, apart?, length(group_by), measures}}
     end
+    |> translate(nil)
+  end
+
+  # Vortex puts nulls last, and `nil` is less than any text.
+  defp sort_groups(table, [_ | tags]) do
+    tags =
+      for {name, _} <- tags,
+          key <- [desc: Expr.is_null(Expr.col(name)), asc: Expr.col(name)],
+          do: key
+
+    Array.sort(table, [{:asc, Expr.col("w")} | tags])
   end
 
   def decode_group({table, base, interval, apart?, tag_count, measures}) do

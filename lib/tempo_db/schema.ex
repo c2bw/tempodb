@@ -222,15 +222,16 @@ defmodule TempoDB.Schema do
 
   defp add([], [], [], points, known), do: {points, known}
 
-  defp field_maps([a], [as], _), do: for(x <- as, do: %{a => x})
-  defp field_maps([a, b], [as, bs], _), do: maps(a, b, as, bs)
-  defp field_maps([a, b, c], [as, bs, cs], _), do: maps(a, b, c, as, bs, cs)
-  defp field_maps([a, b, c, d], [as, bs, cs, ds], _), do: maps(a, b, c, d, as, bs, cs, ds)
+  @doc "A map for each row, given the names of some columns, the columns, and how many rows they have."
+  def field_maps([a], [as], _), do: for(x <- as, do: %{a => x})
+  def field_maps([a, b], [as, bs], _), do: maps(a, b, as, bs)
+  def field_maps([a, b, c], [as, bs, cs], _), do: maps(a, b, c, as, bs, cs)
+  def field_maps([a, b, c, d], [as, bs, cs, ds], _), do: maps(a, b, c, d, as, bs, cs, ds)
 
-  defp field_maps([a, b, c, d, e], [as, bs, cs, ds, es], _),
+  def field_maps([a, b, c, d, e], [as, bs, cs, ds, es], _),
     do: maps(a, b, c, d, e, as, bs, cs, ds, es)
 
-  defp field_maps(names, columns, count),
+  def field_maps(names, columns, count),
     do: columns |> Vortex.zip(count) |> Enum.map(&field_map(names, &1))
 
   defp maps(a, b, [x | xs], [y | ys]), do: [%{a => x, b => y} | maps(a, b, xs, ys)]

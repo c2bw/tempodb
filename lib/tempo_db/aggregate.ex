@@ -4,7 +4,7 @@ defmodule TempoDB.Aggregate do
   # here, and the parts are added up. A part is, for each field, the map
   # `%{count, sum, min, max, increase}` with the entries that are wanted.
 
-  alias TempoDB.{Buffer, Columns, Merge, Plan, Rollup, Snapshot}
+  alias TempoDB.{Buffer, Columns, Merge, Plan, Rollup, Schema, Snapshot}
   alias TempoDB.Storage.Vortex, as: Adapter
 
   # A part of a file that is read on its own has about this many points or more.
@@ -16,7 +16,7 @@ defmodule TempoDB.Aggregate do
     max = snapshot.options.max_result_points
 
     case parts(snapshot, plan, view, stats, max, true) do
-      {:ok, {:direct, chunks}} -> {:ok, finish_direct(chunks, plan, view)}
+      {:ok, {:direct, chunks, parts}} -> {:ok, finish_direct(chunks, parts, plan, view)}
       {:ok, parts} -> {:ok, finish(parts, plan, view)}
       error -> error
     end
@@ -48,7 +48,8 @@ defmodule TempoDB.Aggregate do
         with_rollup(snapshot, rollup, plan, view, stats, max, visible, direct?)
 
       true ->
-        sum_up(snapshot, [{snapshot.segments, visible}], plan, view, stats, max, [visible])
+        sources = [{snapshot.segments, visible}]
+        sum_up(snapshot, sources, plan, view, stats, max, [visible], direct?)
     end
   end
 
@@ -325,7 +326,8 @@ defmodule TempoDB.Aggregate do
   @doc """
   Adds up the rows of files, given as `{files, filter}`, by window and group, after those in memory
   that the filters of `memory` want. Returns `{:ok, parts}`, where parts are a map or a list of
-  `{{window, group}, part of each field}`, without two for the same window and group.
+  `{{window, group}, part of each field}`, without two for the same window and group. With `direct?`, they can also be
+  `{:direct, chunks, parts}` for `finish_direct/4`.
   """
   def sum_up(snapshot, sources, plan, view, stats, max, memory \\ [], direct? \\ false) do
     fold = fold(plan, view, stats, max)
@@ -363,19 +365,16 @@ defmodule TempoDB.Aggregate do
           {[:memory | cut], at_once}
       end
 
-    direct_ok? =
-      direct? and plan.order == :asc and plan.limit == nil and plan.interval != nil and
-        cut != [] and
-        Enum.all?(cut, fn {seg, _, _} ->
-          apart?(snapshot, seg, plan) and Snapshot.schema(snapshot, seg).tags == plan.group_by
-        end)
+    direct? =
+      direct? and plan.order == :asc and plan.limit == nil and plan.interval != nil and cut != []
 
     read = fn
       :memory ->
         {:memory, add_memory(snapshot, memory, plan, view, stats, max)}
 
       {segment, filter, first?} ->
-        {segment, filter, read_segment(snapshot, segment, filter, first?, plan, view, stats, max)}
+        {segment, filter,
+         read_segment(snapshot, segment, filter, {first?, direct?}, plan, view, stats, max)}
     end
 
     # Memory first and then the files in their order, whichever is read first, so that sums of
@@ -383,9 +382,9 @@ defmodule TempoDB.Aggregate do
     result =
       snapshot
       |> Snapshot.read_all(work, at_once, read)
-      |> Enum.reduce_while({:ok, start(%{}, cut, plan.interval, direct_ok?)}, fn
+      |> Enum.reduce_while({:ok, start(%{}, cut, plan.interval, direct?)}, fn
         {:memory, {:ok, parts}}, _ ->
-          {:cont, {:ok, start(parts, cut, plan.interval, direct_ok?)}}
+          {:cont, {:ok, start(parts, cut, plan.interval, direct?)}}
 
         {:memory, error}, _ ->
           {:halt, error}
@@ -398,8 +397,8 @@ defmodule TempoDB.Aggregate do
       end)
 
     case result do
-      {:ok, %{direct: chunks}} when is_list(chunks) ->
-        {:ok, {:direct, Enum.reverse(chunks)}}
+      {:ok, %{direct: chunks, parts: parts}} when is_list(chunks) ->
+        {:ok, {:direct, chunks, parts}}
 
       {:ok, %{parts: parts, alone: alone}} ->
         {:ok, all(alone, parts)}
@@ -414,18 +413,19 @@ defmodule TempoDB.Aggregate do
 
   # Most windows of a long chart are in one file only. Their rows need no map: they are collected in
   # `alone`, and only `parts` can get more from another file. `shared` has the ranges of windows that two
-  # of the files and the memory may have, by the times that are known of them.
+  # of the files and the memory may have, by the times that are known of them. For a chart in order of time, `direct`
+  # has them in place of `alone`, still as columns.
   # Those of the memory, as a list. Without any files they are all.
   defp start(pairs, [], _, _) when is_list(pairs),
     do: %{parts: %{}, alone: [pairs], count: 0, shared: [], interval: nil, direct: nil}
 
-  defp start(pairs, files, interval, direct_ok?) when is_list(pairs),
-    do: start(Map.new(pairs), files, interval, direct_ok?)
+  defp start(pairs, files, interval, direct?) when is_list(pairs),
+    do: start(Map.new(pairs), files, interval, direct?)
 
   defp start(parts, _, nil, _),
     do: %{parts: parts, alone: [], count: 0, shared: :all, interval: nil, direct: nil}
 
-  defp start(parts, files, interval, direct_ok?) do
+  defp start(parts, files, interval, direct?) do
     in_memory =
       case Enum.min_max(Stream.map(parts, fn {{window, _}, _} -> window end), fn -> nil end) do
         nil -> []
@@ -434,7 +434,7 @@ defmodule TempoDB.Aggregate do
 
     ranges = Enum.map(files, fn {segment, filter, _} -> windows(segment, filter, interval) end)
     shared = shared(Enum.sort(in_memory ++ ranges))
-    direct = if direct_ok? and shared == [] and map_size(parts) == 0, do: [], else: nil
+    direct = if direct?, do: [], else: nil
     %{parts: parts, alone: [], count: 0, shared: shared, interval: interval, direct: direct}
   end
 
@@ -504,7 +504,7 @@ defmodule TempoDB.Aggregate do
     end
   end
 
-  defp read_segment(snapshot, segment, filter, first?, plan, view, stats, max) do
+  defp read_segment(snapshot, segment, filter, {first?, direct?}, plan, view, stats, max) do
     # Windows are counted from the first row of the file.
     near = %{filter | from: max(filter.from, segment.min_ts)}
     names = Enum.map(view.fields, &elem(&1, 0))
@@ -521,8 +521,12 @@ defmodule TempoDB.Aggregate do
     with {:ok, file} <- Snapshot.open(snapshot, segment, first?) do
       apart? = apart?(snapshot, segment, plan)
 
-      groups =
-        Adapter.group(file, near, plan.interval, plan.group_by, measures, max, {apart?, whole?})
+      # Rollups are written in the order of their tags.
+      sorted? =
+        direct? and not (apart? and Snapshot.schema(snapshot, segment).tags == plan.group_by)
+
+      how = {apart?, whole?, sorted?}
+      groups = Adapter.group(file, near, plan.interval, plan.group_by, measures, max, how)
 
       Snapshot.close(snapshot, file)
       groups
@@ -548,9 +552,7 @@ defmodule TempoDB.Aggregate do
             by_rows(snapshot, segment, filter, view, sum, fold)
 
           is_list(sum.direct) ->
-            count = sum.count + rows
-            if count > max, do: too_many(max)
-            {:ok, %{sum | count: count, direct: [groups | sum.direct]}}
+            {:ok, add_chunks(groups, segment, filter, max, sum)}
 
           true ->
             {:ok, add_groups(groups, segment, filter, max, sum)}
@@ -600,6 +602,72 @@ defmodule TempoDB.Aggregate do
     if count + map_size(parts) > max, do: too_many(max)
     alone = if alone == [], do: sum.alone, else: [alone | sum.alone]
     %{sum | parts: parts, alone: alone, count: count}
+  end
+
+  # Only shared windows leave their columns.
+  defp add_chunks({_, windows, _, _} = groups, segment, filter, max, sum) do
+    near = near(sum.shared, segment, filter, sum.interval)
+
+    {chunks, _, parts} =
+      windows
+      |> stretches(near, false, 0, [])
+      |> Enum.reduce({sum.direct, groups, sum.parts}, fn {shared?, rows}, {chunks, rest, parts} ->
+        {taken, rest} = split_groups(rest, rows)
+
+        if shared?,
+          do: {chunks, rest, add_shared(taken, parts, max)},
+          else: {[taken | chunks], rest, parts}
+      end)
+
+    count = sum.count + rows_added(chunks, sum.direct)
+    if count + map_size(parts) > max, do: too_many(max)
+    %{sum | count: count, parts: parts, direct: chunks}
+  end
+
+  defp rows_added(chunks, chunks), do: 0
+  defp rows_added([chunk | chunks], before), do: elem(chunk, 0) + rows_added(chunks, before)
+
+  defp add_shared({rows, windows, tags, fields}, parts, max) do
+    windows
+    |> pairs(Adapter.zip(tags, rows), parts_of(fields, rows))
+    |> Enum.reduce(parts, &add_group(&1, &2, max))
+  end
+
+  # How many of some sorted windows in a row are within the ranges, or are not, as `{shared?, count}`. A stretch ends at each
+  # range, also if none of the windows is in it, as the rows of others come in between.
+  defp stretches([window | _] = windows, [{_, last} | near], shared?, count, done)
+       when window > last,
+       do: stretches(windows, near, false, 0, ended(shared?, count, done))
+
+  defp stretches([window | windows], [{first, _} | _] = near, false, count, done)
+       when window >= first,
+       do: stretches(windows, near, true, 1, ended(false, count, done))
+
+  defp stretches([_ | windows], near, shared?, count, done),
+    do: stretches(windows, near, shared?, count + 1, done)
+
+  defp stretches([], _, shared?, count, done), do: Enum.reverse(ended(shared?, count, done))
+
+  defp ended(_, 0, done), do: done
+  defp ended(shared?, count, done), do: [{shared?, count} | done]
+
+  defp split_groups({rows, _, _, _} = groups, rows), do: {groups, nil}
+
+  defp split_groups({all, windows, tags, fields}, rows) do
+    split = &Enum.split(&1, rows)
+    {windows, more_windows} = split.(windows)
+    {tags, more_tags} = tags |> Enum.map(split) |> Enum.unzip()
+
+    {fields, more_fields} =
+      fields
+      |> Enum.map(fn stats ->
+        {names, columns} = Enum.unzip(stats)
+        {columns, more} = columns |> Enum.map(split) |> Enum.unzip()
+        {Enum.zip(names, columns), Enum.zip(names, more)}
+      end)
+      |> Enum.unzip()
+
+    {{rows, windows, tags, fields}, {all - rows, more_windows, more_tags, more_fields}}
   end
 
   # The ranges that a file can have a part in.
@@ -780,36 +848,70 @@ defmodule TempoDB.Aggregate do
 
   ## Results
 
-  # Single-pass columnar conversion for disjoint sorted `apart?` rollup tables: skips
-  # intermediate tuple/map allocations and skips `Enum.sort`.
-  defp finish_direct(
-         chunks,
-         %{single?: true, aggregates: [:mean], group_by: [tag_name]} = _plan,
-         %{fields: [{field_name, _}]}
-       ) do
-    {rows, _} =
-      Enum.reduce(chunks, {[], {nil, nil, %{}}}, fn {_count, windows, [tag_col],
-                                                     [[count: counts, sum: sums]]},
-                                                    {acc, cache} ->
-        direct_mean_1tag(windows, tag_col, counts, sums, tag_name, field_name, acc, cache)
-      end)
-
-    Enum.reverse(rows)
-  end
-
-  defp finish_direct(chunks, plan, view) do
+  # Rows out of chunks of columns, each in order of windows and groups, and of the parts of all other windows. No part is
+  # between two windows of a chunk. So only the parts need sorting, and most rows no map of their stats.
+  defp finish_direct(chunks, parts, plan, view) do
     names = Enum.map(view.fields, &elem(&1, 0))
+    chunks = Enum.sort_by(chunks, fn {_, [first | _], _, _} -> first end)
+    parts = Enum.sort(for {{window, group}, values} <- parts, do: {window, group, values})
 
-    {rows, _} =
-      Enum.reduce(chunks, {[], {nil, nil, %{}}}, fn {count, windows, tags, fields},
-                                                    {acc, cache} ->
-        groups = Adapter.zip(tags, count)
-        parts_list = parts_of(fields, count)
-        direct_general(windows, groups, parts_list, names, plan, acc, cache)
+    {rows, parts, cache} =
+      Enum.reduce(chunks, {[], parts, {nil, nil, %{}}}, fn chunk, {rows, parts, cache} ->
+        {rows, parts, cache} = parts_before(parts, hd(elem(chunk, 1)), names, plan, rows, cache)
+        {rows, cache} = chunk_rows(chunk, names, plan, rows, cache)
+        {rows, parts, cache}
       end)
 
+    # An atom is more than any window.
+    {rows, [], _} = parts_before(parts, :end, names, plan, rows, cache)
     Enum.reverse(rows)
   end
+
+  defp parts_before([{window, group, values} | parts], first, names, plan, rows, cache)
+       when window < first do
+    values = [values(names, values, plan)]
+    {rows, cache} = direct_general([window], [group], values, plan, rows, cache)
+    parts_before(parts, first, names, plan, rows, cache)
+  end
+
+  defp parts_before(parts, _, _, _, rows, cache), do: {rows, parts, cache}
+
+  defp chunk_rows(
+         {_, windows, [tags], [[count: counts, sum: sums]]},
+         [name],
+         %{single?: true, aggregates: [:mean], group_by: [tag]},
+         rows,
+         cache
+       ),
+       do: direct_mean_1tag(windows, tags, counts, sums, tag, name, rows, cache)
+
+  defp chunk_rows({count, windows, tags, fields}, names, plan, rows, cache) do
+    columns = Enum.map(fields, &results(&1, count, plan))
+    values = Schema.field_maps(names, columns, count)
+    direct_general(windows, Adapter.zip(tags, count), values, plan, rows, cache)
+  end
+
+  # `value/2` for each row of a chunk.
+  defp results(stats, _, %{single?: true, aggregates: [aggregate]}),
+    do: result_column(aggregate, stats)
+
+  defp results(stats, count, %{aggregates: aggregates}) do
+    columns = Enum.map(aggregates, &result_column(&1, stats))
+    Schema.field_maps(aggregates, columns, count)
+  end
+
+  defp result_column(:mean, stats), do: mean_column(stats[:count], stats[:sum])
+  defp result_column(:count, stats), do: Enum.map(stats[:count], &known(:count, &1))
+  defp result_column(:sum, stats), do: Enum.map(stats[:sum], &result(:sum, %{sum: &1}))
+  defp result_column(stat, stats), do: stats[stat]
+
+  defp mean_column([count | counts], [sum | sums]),
+    do: [mean(count, sum) | mean_column(counts, sums)]
+
+  defp mean_column([], []), do: []
+
+  defp mean(count, _) when count in [0, nil], do: nil
+  defp mean(count, sum), do: result(:mean, %{count: count, sum: sum})
 
   defp direct_mean_1tag(
          [w | ws],
@@ -833,20 +935,13 @@ defmodule TempoDB.Aggregate do
           {new, Map.put(tags, t, new)}
       end
 
-    val =
-      cond do
-        c == 0 or c == nil -> nil
-        is_atom(s) and s != nil -> throw({:aggregate, {:overflow, %{aggregate: :mean}}})
-        true -> s / c
-      end
-
-    row = %{timestamp: label, tags: tag_map, values: %{field_name => val}}
+    row = %{timestamp: label, tags: tag_map, values: %{field_name => mean(c, s)}}
     direct_mean_1tag(ws, ts, cs, ss, tag_name, field_name, [row | acc], {last, label, tags})
   end
 
   defp direct_mean_1tag([], [], [], [], _, _, acc, cache), do: {acc, cache}
 
-  defp direct_general([w | ws], [group | gs], [vals | vs], names, plan, acc, {last, label, tags}) do
+  defp direct_general([w | ws], [group | gs], [vals | vs], plan, acc, {last, label, tags}) do
     {label, last} = if w == last, do: {label, last}, else: {label(w), w}
 
     {names_of, tags} =
@@ -859,11 +954,11 @@ defmodule TempoDB.Aggregate do
           {new, Map.put(tags, group, new)}
       end
 
-    row = %{timestamp: label, tags: names_of, values: values(names, vals, plan)}
-    direct_general(ws, gs, vs, names, plan, [row | acc], {last, label, tags})
+    row = %{timestamp: label, tags: names_of, values: vals}
+    direct_general(ws, gs, vs, plan, [row | acc], {last, label, tags})
   end
 
-  defp direct_general([], [], [], _, _, acc, cache), do: {acc, cache}
+  defp direct_general([], [], [], _, acc, cache), do: {acc, cache}
 
   defp finish(parts, plan, view) do
     sign = if plan.order == :asc, do: 1, else: -1

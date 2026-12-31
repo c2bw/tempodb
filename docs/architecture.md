@@ -117,6 +117,9 @@ order of the files. Most windows of a long chart are in one file only, which the
 any is read. Only the others go through a map to be added up. So every window is added up in the same order as by one process, and the last
 digits of float sums do not depend on the machine or its load.
 
+For a chart in order of time, the windows of one file only also stay in columns, as Vortex returns them in their order,
+until they become rows. Points in memory that a rollup does not have yet leave all but the windows they share with it as they are.
+
 A query uses as many processes as Vortex has threads, divided by the queries that run when it starts,
 and never more than `:max_open_segments`. We first split every query fully. With 60 callers that was
 up to 21% slower than no splitting at all, because all threads were busy anyway.
