@@ -96,6 +96,12 @@ of a bucket for at most 50,000 rows at a time, so that writes do not wait for lo
 **Columns** for `TempoDB.columns/3` come from Vortex as they are, for each file that shares its times with no other file
 or buffer. Only where times overlap are rows merged and turned into columns.
 
+**Files are read ahead** with a filter on tags and no limit, for `TempoDB.columns/3` and queries with 2,000 points or more.
+Finding the rows of one host takes a good part of the time, so Vortex does that for up to four files at once, while the
+caller makes lists of an earlier one. Each may have up to 131,072 rows and 16 MiB. Beyond that, the rest is read file
+by file. From four queries at a time on, nothing is read ahead, as with [aggregates](#aggregates-in-parallel). Without a
+filter, nearly all of the time goes into the lists. One host over seven files took 29 ms in place of 43 ms.
+
 **Large rows** are more than the 8 MiB that a step of reading may hold. Vortex counts whole blocks of a file for that,
 of up to 8,192 rows, so fewer rows at once do not help. Reading then goes on behind the last row without that limit, 256
 rows at a time. Up to Vortex 0.1.6 batches could not be much smaller: with 700 of them in one block, it ended the VM with

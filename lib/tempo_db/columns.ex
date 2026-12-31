@@ -14,6 +14,10 @@ defmodule TempoDB.Columns do
   # So many rows that share times are sorted at once, in native memory.
   @sort_rows 500_000
   @sort_bytes 256 * 1024 * 1024
+  # So many files are read at once ahead of the one whose lists are made, each up to these rows and bytes.
+  @ahead 4
+  @ahead_rows 131_072
+  @ahead_bytes 16 * 1024 * 1024
   # Sorted rows that become lists at once.
   @batch 65_536
 
@@ -43,7 +47,7 @@ defmodule TempoDB.Columns do
   defp read_all(snapshot, plan, view, keep) do
     with {:ok, groups, filter} <- groups(snapshot, plan),
          how = {plan, filter, view, keep, &Merge.memory_sizes/6},
-         {:ok, {_, {batches, _, _}}} <- read(groups, snapshot, how, {0, {[], 0, 0}}),
+         {:ok, {_, {batches, _, _}}} <- read_groups(groups, snapshot, how, {0, {[], 0, 0}}),
          do: result(batches, view)
   end
 
@@ -65,13 +69,17 @@ defmodule TempoDB.Columns do
 
     files =
       for s <- snapshot.segments, s.max_ts >= filter.from, s.min_ts < filter.to do
-        # As if each value of a tag had as many rows.
-        values = for {name, _} <- filter.tags, do: values(s, view.tag_at[name])
-        div(Rollup.rows_between(s, filter.from, filter.to), Enum.max(values, fn -> 1 end))
+        rows_of(s, filter, view)
       end
 
     files = Enum.sum(files)
     if files >= most, do: most, else: min(files + in_memory(snapshot, filter, view), most)
+  end
+
+  # As if each value of a tag had as many rows.
+  defp rows_of(segment, filter, view) do
+    values = for {name, _} <- filter.tags, do: values(segment, view.tag_at[name])
+    div(Rollup.rows_between(segment, filter.from, filter.to), Enum.max(values, fn -> 1 end))
   end
 
   defp values(segment, at) do
@@ -116,8 +124,71 @@ defmodule TempoDB.Columns do
   def fold(snapshot, plan, view, acc, fun) do
     with {:ok, groups, filter} <- groups(snapshot, plan),
          how = {plan, filter, view, fun, &Merge.memory_columns/6},
-         {:ok, {_, acc}} <- read(groups, snapshot, how, {0, acc}),
+         {:ok, {_, acc}} <- read_groups(groups, snapshot, how, {0, acc}),
          do: {:ok, acc}
+  end
+
+  # With a filter on tags, Vortex takes about as long to find the rows of a file as it takes to make lists of them. So
+  # it does the first for the next files meanwhile. Without a filter, the lists take nearly all of the time.
+  defp read_groups(groups, snapshot, {plan, _, _, _, _} = how, done) do
+    at_once = if plan.limit == nil and plan.tags != [], do: at_once(groups, snapshot), else: 1
+
+    if at_once > 1,
+      do: ahead(groups, at_once, snapshot, how, done),
+      else: read(groups, snapshot, how, done)
+  end
+
+  # As for aggregates, many callers are not split further.
+  defp at_once([_, _ | _], %{readers: readers} = snapshot) when readers < 4,
+    do: @ahead |> min(Adapter.parallel(readers)) |> min(snapshot.options.max_open_segments)
+
+  defp at_once(_, _), do: 1
+
+  defp ahead([], _, _, _, done), do: {:ok, done}
+
+  defp ahead(groups, at_once, snapshot, {_, filter, view, _, _} = how, done) do
+    case Enum.split_while(groups, &ahead?(&1, filter, view)) do
+      {[_, _ | _] = files, rest} ->
+        case read_files(files, at_once, snapshot, how, done) do
+          {:ok, done} -> ahead(rest, at_once, snapshot, how, done)
+          # The estimate was wrong, and may be so for the others.
+          {:too_large, files, done} -> read(files ++ rest, snapshot, how, done)
+          error -> error
+        end
+
+      {files, rest} ->
+        {next, rest} = Enum.split(rest, 1)
+
+        with {:ok, done} <- read(files ++ next, snapshot, how, done),
+             do: ahead(rest, at_once, snapshot, how, done)
+    end
+  end
+
+  defp ahead?([{:file, segment}], filter, view), do: rows_of(segment, filter, view) <= @ahead_rows
+  defp ahead?(_, _, _), do: false
+
+  # Tables of Vortex go to this process without a copy.
+  defp read_files(files, at_once, snapshot, {plan, filter, view, keep, _}, done) do
+    schema = schema(snapshot, view)
+    # Each process gets a copy of the snapshot, and needs no list of files.
+    snapshot = %{snapshot | segments: []}
+    find = fn [file] -> table(file, snapshot, schema, filter, view, @ahead_rows, @ahead_bytes) end
+
+    snapshot
+    |> Snapshot.read_all(files, at_once, find)
+    |> Enum.reduce_while({files, done}, fn found, {[_ | left] = files, done} ->
+      with {:ok, [table], _, _} <- found,
+           {:ok, done} <- table |> slices(view, plan.order, 0) |> collect(nil, keep, done) do
+        {:cont, {left, done}}
+      else
+        :too_large -> {:halt, {:too_large, files, done}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {[], done} -> {:ok, done}
+      other -> other
+    end
   end
 
   defp read([], _, _, done), do: {:ok, done}
@@ -219,13 +290,7 @@ defmodule TempoDB.Columns do
   defp sorted(_, _, _, _, _), do: :no
 
   defp sort(sources, snapshot, filter, view) do
-    names = &Enum.map(&1, fn {name, _} -> name end)
-
-    schema = %{
-      snapshot.schema
-      | tags: names.(view.tags),
-        fields: Enum.zip(names.(view.fields), view.types)
-    }
+    schema = schema(snapshot, view)
 
     sources
     |> Enum.reduce_while({:ok, [], @sort_rows, @sort_bytes}, fn source,
@@ -241,6 +306,13 @@ defmodule TempoDB.Columns do
       {:ok, tables, _, _} -> Adapter.sort_together(tables)
       other -> other
     end
+  end
+
+  # With the columns of a view only.
+  defp schema(snapshot, view) do
+    names = &Enum.map(&1, fn {name, _} -> name end)
+    fields = Enum.zip(names.(view.fields), view.types)
+    %{snapshot.schema | tags: names.(view.tags), fields: fields}
   end
 
   defp table({:file, segment}, snapshot, schema, filter, _view, rows, bytes) do
