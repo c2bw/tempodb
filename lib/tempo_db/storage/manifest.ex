@@ -262,15 +262,22 @@ defmodule TempoDB.Storage.Manifest do
   `{:error, :before_commit, reason}` means that the old generation still counts, and
   `{:error, :uncertain, reason}` that either may.
   """
-  def commit(disk, root, manifest) do
+  def commit(disk, root, manifest), do: commit_encoded(disk, root, encoded(manifest))
+
+  @doc "What `commit_encoded/3` needs of a manifest. Far less than the manifest, for another process."
+  def encoded(manifest) do
     bytes = encode(manifest)
-    path = Layout.manifest(root, manifest.generation)
+    {manifest.generation, bytes, current(manifest, bytes)}
+  end
+
+  def commit_encoded(disk, root, {generation, bytes, current}) do
+    path = Layout.manifest(root, generation)
     tmp = &Path.join([root, "tmp", &1])
 
     with :ok <- if(byte_size(bytes) > @max_bytes, do: too_large(path), else: :ok),
          :ok <- Disk.publish(disk, tmp.("manifest"), path, bytes),
          :ok <- Disk.barrier(disk, :manifest_durable),
-         :ok <- Disk.write_new(disk, tmp.("current"), current(manifest, bytes)),
+         :ok <- Disk.write_new(disk, tmp.("current"), current),
          :ok <- Disk.barrier(disk, :current_staged) do
       with :ok <- Disk.rename(disk, tmp.("current"), Layout.current(root)),
            :ok <- Disk.barrier(disk, :current_renamed),

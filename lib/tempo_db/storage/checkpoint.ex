@@ -76,12 +76,35 @@ defmodule TempoDB.Storage.Checkpoint do
 
   Returns `{:ok, manifest}`, or an error as from `Manifest.commit/3`.
   """
-  def publish(disk, root, next, staged, synced_dirs \\ MapSet.new()) do
-    with :ok <- link_all(disk, root, staged, synced_dirs),
+  def publish(disk, root, next, staged) do
+    with :ok <- publish_prepared(disk, root, prepare(disk, root, next, staged)), do: {:ok, next}
+  end
+
+  @doc """
+  What `publish_prepared/3` has to do, without the manifest and the metadata of its files, which can be large to send to
+  another process. `synced_dirs` are known to be durable.
+  """
+  def prepare(disk, root, next, staged, synced_dirs \\ MapSet.new()) do
+    links = for item <- staged, do: {elem(item, 1), Layout.file(root, elem(item, 0))}
+    days = staged |> files() |> Enum.map(&Layout.file_dir(root, &1)) |> Enum.uniq()
+    groups = days |> Enum.map(&Path.dirname/1) |> Enum.uniq()
+    # Tests with a hook go through all steps.
+    known? = &(disk.hook == nil and MapSet.member?(synced_dirs, &1))
+
+    %{
+      links: links,
+      new_dirs: Enum.reject(groups, known?) ++ Enum.reject(days, known?),
+      days: days,
+      manifest: Manifest.encoded(next)
+    }
+  end
+
+  def publish_prepared(disk, root, work) do
+    with :ok <- link_all(disk, work),
          :ok <- Disk.barrier(disk, :segments_linked),
-         :ok <- Manifest.commit(disk, root, next),
+         :ok <- Manifest.commit_encoded(disk, root, work.manifest),
          :ok <- committed(Disk.barrier(disk, :current_durable)) do
-      {:ok, next}
+      :ok
     else
       {:error, reason} -> {:error, :before_commit, reason}
       error -> error
@@ -91,27 +114,13 @@ defmodule TempoDB.Storage.Checkpoint do
   defp committed(:ok), do: :ok
   defp committed({:error, reason}), do: {:error, :uncertain, reason}
 
-  defp link_all(disk, root, staged, synced_dirs) do
-    days = staged |> files() |> Enum.map(&Layout.file_dir(root, &1)) |> Enum.uniq()
-    groups = days |> Enum.map(&Path.dirname/1) |> Enum.uniq()
-    skip_known? = disk.hook == nil
-
-    need_groups =
-      if skip_known?, do: Enum.reject(groups, &MapSet.member?(synced_dirs, &1)), else: groups
-
-    need_days =
-      if skip_known?, do: Enum.reject(days, &MapSet.member?(synced_dirs, &1)), else: days
-
-    with :ok <- each(need_groups, &Disk.mkdir(disk, &1)),
-         :ok <- each(need_days, &Disk.mkdir(disk, &1)),
+  defp link_all(disk, work) do
+    with :ok <- each(work.new_dirs, &Disk.mkdir(disk, &1)),
          :ok <-
-           each(staged, fn staged ->
-             file = elem(staged, 0)
-
-             with :ok <- Disk.link(disk, elem(staged, 1), Layout.file(root, file)),
-                  do: Disk.barrier(disk, :segment_linked)
+           each(work.links, fn {staged, path} ->
+             with :ok <- Disk.link(disk, staged, path), do: Disk.barrier(disk, :segment_linked)
            end),
-         do: each(days, &Disk.sync_dir(disk, &1))
+         do: each(work.days, &Disk.sync_dir(disk, &1))
   end
 
   @doc "Removes the files of a job that will not be committed, or that has been."

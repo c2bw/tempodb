@@ -28,6 +28,8 @@ defmodule TempoDB.Coordinator do
   # A group of writes takes no more along once its frames have this size.
   @group_bytes 1024 * 1024
   @first_time Plan.first_time()
+  # A supervisor waits 5 seconds for this process.
+  @end_commit 4_000
   # In words. Below twice of this it is not worth a collection.
   @small_heap 1024 * 1024
   # Where the rows begin in a payload with no new schemas.
@@ -161,6 +163,9 @@ defmodule TempoDB.Coordinator do
       obsolete: [],
       retired_handles: [],
       synced_dirs: MapSet.new(),
+      # The commit that is under way, and the flush or job that waits for its end.
+      commit: nil,
+      queue: [],
       # The maintenance that is under way, who waits for its end, and whether it failed lately.
       job: nil,
       maintainers: [],
@@ -758,10 +763,24 @@ defmodule TempoDB.Coordinator do
     %{state | frozen: frozen}
   end
 
+  # Commits go one after another, in a process of their own, and writes go on meanwhile. What waits for its turn is a
+  # flush with its files, or a job with those of its own.
+  defp publish_next(%{commit: nil, queue: [next | rest]} = state) do
+    state = %{state | queue: rest}
+
+    case next do
+      {:flush, staged} -> publish(state, staged)
+      {:job, staged} -> publish_job(state, staged)
+    end
+  end
+
+  defp publish_next(state), do: state
+
   defp publish(state, staged) do
     %{buffer: buffer, versions: versions, job: job} = state.frozen
     state = advance_floors(state)
     next = Checkpoint.next(state.manifest, staged, versions, buffer.last_seq, state.floors)
+    next = %{next | rollups: state.rollups}
 
     {next, expired} =
       if state.job == nil and state.options.maintenance == :auto and not state.paused do
@@ -775,11 +794,10 @@ defmodule TempoDB.Coordinator do
 
     # Readers see the new files and the end of the buffer at once, or they would find its points twice.
     settle = &%{&1 | frozen: nil, retired: [buffer | &1.retired]}
-    flushed = &flush_event(state, length(Tables.segments(staged)), &1)
 
-    case commit(state, next, staged, settle) do
-      {:ok, state} ->
-        flushed.(:ok)
+    commit(state, next, staged, settle, fn
+      {:ok, before}, state ->
+        flush_event(before, length(Tables.segments(staged)), :ok)
         if expired != [], do: emit_retention(state, expired)
 
         state = state |> solved(:flush) |> drop_retired()
@@ -789,15 +807,11 @@ defmodule TempoDB.Coordinator do
 
         Enum.each(done, fn {from, _} -> GenServer.reply(from, :ok) end)
         Checkpoint.clean(state.disk, state.root, job)
-        send(self(), :maintain)
-        {:ok, %{state | waiters: waiting} |> reclaim_logs() |> collect() |> maybe_flush()}
+        %{state | waiters: waiting} |> reclaim_logs() |> collect() |> maybe_flush()
 
-      {:error, reason} ->
-        {:ok, flush_failed(state, reason, staged)}
-
-      stop ->
-        stop
-    end
+      {:error, reason}, state ->
+        flush_failed(state, reason, staged)
+    end)
   end
 
   # No write goes on during a full collection, which takes longer the more files there are. So there is none until the
@@ -813,61 +827,34 @@ defmodule TempoDB.Coordinator do
 
   defp heap, do: self() |> Process.info(:total_heap_size) |> elem(1)
 
-  # Makes a manifest the current one, on disk and then for new readers.
-  # `settle` changes the state in the same step.
-  defp commit(state, next, staged, settle \\ & &1) do
+  # Makes a manifest the current one, on disk and then for new readers. `settle` changes the state in the same step as
+  # the latter. Then `done` gets `{:ok, state before it}` or `{:error, reason}`, and the state.
+  #
+  # Between the two the state goes on with writes, so both must change what it is by then. Files, rollups and the manifest
+  # change only by commits, of which there is one at a time.
+  defp commit(%{commit: nil} = state, next, staged, settle, done) do
     # Only measurements that the manifest knows can have a floor there.
     known = Map.new(next.schemas, &{&1.id, true})
     floors = Map.filter(state.floors, fn {id, _} -> is_map_key(known, id) end)
-    next = %{next | floors: floors, rollups: state.rollups}
-    {next, gone, empty} = Manifest.settle(state.manifest, next)
+    {next, gone, empty} = Manifest.settle(state.manifest, %{next | floors: floors})
+    %{disk: disk, root: root} = state
+    work = Checkpoint.prepare(disk, root, next, staged, state.synced_dirs)
 
-    case Checkpoint.publish(state.disk, state.root, next, staged, state.synced_dirs) do
-      {:ok, manifest} ->
-        added = Tables.segments(staged)
-        # These files were just read back and compared.
-        :ets.insert(state.verified, Enum.map(added, &{&1.id}))
-        for %{id: id} <- gone, key <- [id, {:times, id}], do: :ets.delete(state.verified, key)
+    # Linked to this process, so that it cannot go on for long without the lock.
+    task = Task.async(fn -> Checkpoint.publish_prepared(disk, root, work) end)
+    change = %{next: next, staged: staged, gone: gone, empty: empty, settle: settle}
+    %{state | commit: %{task: task, change: change, done: done}}
+  end
 
-        evicted_handles =
-          for %{id: id} <- gone,
-              [{_, file}] <- [:ets.take(state.handles, id)],
-              do: {manifest.generation, file}
+  defp committed(%{commit: %{change: change, done: done}} = state, result) do
+    state = %{state | commit: nil}
 
-        if gone != [], do: :ets.delete_all_objects(state.last)
-        # A pack is a file of its own, and stays while one of its tables counts.
-        files = Enum.filter(gone, &(&1.pack == nil)) ++ empty
-        obsolete = Enum.map(files, &{manifest.generation, &1})
-        old = Layout.manifest(state.root, manifest.generation - 2)
-        Disk.delete(state.disk, old)
-
-        synced_dirs =
-          Enum.reduce(staged, state.synced_dirs, fn item, acc ->
-            day_dir = Layout.file_dir(state.root, elem(item, 0))
-            acc |> MapSet.put(day_dir) |> MapSet.put(Path.dirname(day_dir))
-          end)
-
-        rollup_files =
-          if Enum.any?(gone, &(&1.rollup_id > 0)) or Enum.any?(added, &(&1.rollup_id > 0)),
-            do: Rollup.index(manifest.segments),
-            else: state.rollup_files
-
-        {:ok,
-         %{
-           state
-           | manifest: manifest,
-             segments: replace(state.segments, gone, added),
-             rollup_files: rollup_files,
-             obsolete: obsolete ++ state.obsolete,
-             retired_handles: evicted_handles ++ state.retired_handles,
-             synced_dirs: synced_dirs
-         }
-         |> settle.()
-         |> publish_epoch()
-         |> reclaim_files()}
+    case result do
+      :ok ->
+        {:ok, {:ok, state} |> done.(settled(state, change)) |> go_on()}
 
       {:error, :before_commit, reason} ->
-        {:error, reason}
+        {:ok, {:error, reason} |> done.(reclaim_files(state)) |> go_on()}
 
       {:error, :uncertain, reason} ->
         # Disk may hold either generation. Only a recovery can tell.
@@ -881,9 +868,61 @@ defmodule TempoDB.Coordinator do
     end
   end
 
+  # Maintenance does nothing during a commit, so it has to look again.
+  defp go_on(state) do
+    send(self(), :maintain)
+    publish_next(state)
+  end
+
+  defp settled(state, %{next: manifest, staged: staged, gone: gone} = change) do
+    added = Tables.segments(staged)
+    # These files were just read back and compared.
+    :ets.insert(state.verified, Enum.map(added, &{&1.id}))
+    for %{id: id} <- gone, key <- [id, {:times, id}], do: :ets.delete(state.verified, key)
+
+    evicted_handles =
+      for %{id: id} <- gone,
+          [{_, file}] <- [:ets.take(state.handles, id)],
+          do: {manifest.generation, file}
+
+    if gone != [], do: :ets.delete_all_objects(state.last)
+    # A pack is a file of its own, and stays while one of its tables counts.
+    files = Enum.filter(gone, &(&1.pack == nil)) ++ change.empty
+    obsolete = Enum.map(files, &{manifest.generation, &1})
+    old = Layout.manifest(state.root, manifest.generation - 2)
+    Disk.delete(state.disk, old)
+
+    synced_dirs =
+      Enum.reduce(staged, state.synced_dirs, fn item, acc ->
+        day_dir = Layout.file_dir(state.root, elem(item, 0))
+        acc |> MapSet.put(day_dir) |> MapSet.put(Path.dirname(day_dir))
+      end)
+
+    rollup_files =
+      if Enum.any?(gone, &(&1.rollup_id > 0)) or Enum.any?(added, &(&1.rollup_id > 0)),
+        do: Rollup.index(manifest.segments),
+        else: state.rollup_files
+
+    %{
+      state
+      | manifest: manifest,
+        segments: replace(state.segments, gone, added),
+        rollup_files: rollup_files,
+        obsolete: obsolete ++ state.obsolete,
+        retired_handles: evicted_handles ++ state.retired_handles,
+        synced_dirs: synced_dirs
+    }
+    |> change.settle.()
+    |> publish_epoch()
+    |> reclaim_files()
+  end
+
   # Deletes files that no manifest names any more, once no reader has a snapshot from before.
   # What cannot be deleted stays in the list for the next time.
   defp reclaim_files(%{obsolete: [], retired_handles: []} = state), do: update_reclaim_flag(state)
+
+  # A commit may be about to put files into a directory that would go with its last one.
+  defp reclaim_files(%{commit: %{}} = state), do: update_reclaim_flag(state)
 
   defp reclaim_files(state) do
     state = sweep_lent(state)
@@ -998,8 +1037,10 @@ defmodule TempoDB.Coordinator do
 
   # One job at a time, so the files that it reads stay in the manifest until it is done. Flushes
   # go on beside it: they only add files.
-  defp maintain(%{job: %{}} = state), do: {:ok, state}
-  defp maintain(%{closing: %{}} = state), do: {:ok, state}
+  # It takes one step at a time: after a commit it looks again, see `go_on/1`.
+  defp maintain(%{job: %{}} = state), do: state
+  defp maintain(%{commit: %{}} = state), do: state
+  defp maintain(%{closing: %{}} = state), do: state
 
   defp maintain(state) do
     force? = state.maintainers != []
@@ -1007,45 +1048,46 @@ defmodule TempoDB.Coordinator do
     work? = force? or (state.options.maintenance == :auto and not state.paused)
 
     if work? or state.drops != [] or state.expirers != [] do
-      with {:ok, state} <- drop_rollups(state),
+      with :nothing <- drop_rollups(state),
            state = advance_floors(state),
-           {:ok, state} <- if(work?, do: new_rollups(state), else: {:ok, state}),
-           {:ok, state} <- expire(state) do
+           :nothing <- if(work?, do: new_rollups(state), else: :nothing),
+           :nothing <- expire(state) do
         Enum.each(state.expirers, &GenServer.reply(&1, :ok))
         state = %{state | expirers: []}
-        {:ok, if(work?, do: next_job(state, force?), else: state)}
-      else
-        {:error, reason} -> {:ok, maintenance_failed(state, reason)}
-        stop -> stop
+        if work?, do: next_job(state, force?), else: state
       end
     else
-      {:ok, state}
+      state
     end
   end
 
-  defp amend(state, changes, staged \\ []) do
+  defp amend(state, changes, settle, done) do
     next = Map.merge(state.manifest, Map.new(changes))
-    commit(state, %{next | generation: next.generation + 1}, staged)
+
+    commit(state, %{next | generation: next.generation + 1}, [], settle, fn
+      {:ok, _}, state -> done.(state)
+      {:error, reason}, state -> maintenance_failed(state, reason)
+    end)
   end
 
-  defp drop_rollups(%{drops: []} = state), do: {:ok, state}
+  defp drop_rollups(%{drops: []}), do: :nothing
 
-  defp drop_rollups(%{drops: drops, rollups: rollups} = state) do
+  defp drop_rollups(%{drops: drops} = state) do
     ids = Enum.map(drops, &elem(&1, 1))
+    without = fn state -> Enum.reject(state.rollups, &(&1.id in ids)) end
     kept = Enum.reject(state.manifest.segments, &(&1.rollup_id in ids))
-    without = %{state | rollups: Enum.reject(rollups, &(&1.id in ids))}
 
-    case amend(without, segments: kept) do
-      {:ok, state} ->
-        Enum.each(drops, fn {from, _} -> GenServer.reply(from, :ok) end)
-        {:ok, %{state | drops: []}}
-
-      {:error, reason} ->
-        {:error, reason}
-
-      stop ->
-        stop
-    end
+    amend(
+      state,
+      [segments: kept, rollups: without.(state)],
+      &%{&1 | rollups: without.(&1)},
+      fn state ->
+        # More can have been asked for by now.
+        {done, left} = Enum.split_with(state.drops, fn {_, id} -> id in ids end)
+        Enum.each(done, fn {from, _} -> GenServer.reply(from, :ok) end)
+        %{state | drops: left}
+      end
+    )
   end
 
   # A rollup begins once its measurement has numbers in files. If points have expired already, it
@@ -1072,13 +1114,14 @@ defmodule TempoDB.Coordinator do
       end
 
     if new == [] do
-      {:ok, state}
+      :nothing
     else
-      with {:error, reason} <-
-             amend(%{state | rollups: state.rollups ++ new},
-               next_rollup_id: manifest.next_rollup_id + length(new)
-             ),
-           do: {:error, reason}
+      amend(
+        state,
+        [rollups: state.rollups ++ new, next_rollup_id: manifest.next_rollup_id + length(new)],
+        &%{&1 | rollups: &1.rollups ++ new},
+        & &1
+      )
     end
   end
 
@@ -1086,13 +1129,13 @@ defmodule TempoDB.Coordinator do
   defp expire(state) do
     case Enum.split_with(state.manifest.segments, &expired?(&1, state)) do
       {[], _} ->
-        {:ok, state}
+        :nothing
 
       {gone, kept} ->
-        with {:ok, state} <- amend(state, segments: kept) do
+        amend(state, [segments: kept, rollups: state.rollups], & &1, fn state ->
           emit_retention(state, gone)
-          {:ok, state}
-        end
+          state
+        end)
     end
   end
 
@@ -1236,34 +1279,34 @@ defmodule TempoDB.Coordinator do
     })
   end
 
-  defp job_done(%{job: job} = state, {:ok, staged}) do
+  defp publish_job(%{job: job} = state, staged) do
     ids = MapSet.new(job.inputs, & &1.id)
+    manifest = state.manifest
 
-    segments =
-      Enum.reject(state.manifest.segments, &(&1.id in ids)) ++ Tables.segments(staged)
+    next = %{
+      manifest
+      | generation: manifest.generation + 1,
+        segments: Enum.reject(manifest.segments, &(&1.id in ids)) ++ Tables.segments(staged),
+        packs: manifest.packs ++ Tables.packs(staged),
+        rollups: state.rollups
+    }
 
-    changes = [segments: segments, packs: state.manifest.packs ++ Tables.packs(staged)]
-
-    case amend(%{state | job: nil}, changes, staged) do
-      {:ok, state} ->
+    commit(state, next, staged, &%{&1 | job: nil}, fn
+      {:ok, _}, state ->
         job_event(state, job, length(staged), :ok)
         Checkpoint.clean(state.disk, state.root, job.id)
-        send(self(), :maintain)
-        {:ok, state}
+        state
 
-      {:error, reason} ->
+      {:error, reason}, state ->
         Checkpoint.clean(state.disk, state.root, job.id, staged)
-        {:ok, maintenance_failed(%{state | job: nil}, reason)}
-
-      stop ->
-        stop
-    end
+        maintenance_failed(%{state | job: nil}, reason)
+    end)
   end
 
-  defp job_done(%{job: job} = state, {:error, reason}) do
+  defp job_failed(%{job: job} = state, reason) do
     job_event(state, job, 0, Telemetry.result({:error, reason}))
     Checkpoint.clean(state.disk, state.root, job.id)
-    {:ok, maintenance_failed(%{state | job: nil}, reason)}
+    maintenance_failed(%{state | job: nil}, reason)
   end
 
   # The old files are all still there. The next check tries again.
@@ -1519,7 +1562,8 @@ defmodule TempoDB.Coordinator do
     state = state |> close_step() |> publish_usage()
 
     case state.closing do
-      %{drained: drained, flushed: flushed} when drained != :waiting and flushed != :waiting ->
+      %{drained: drained, flushed: flushed}
+      when drained != :waiting and flushed != :waiting and state.commit == nil ->
         {:stop, :normal, state}
 
       _ ->
@@ -1538,7 +1582,7 @@ defmodule TempoDB.Coordinator do
     Process.demonitor(ref, [:flush])
 
     case result do
-      {:ok, staged} -> state |> publish(staged) |> went()
+      {:ok, staged} -> state |> staged(:flush, staged) |> noreply()
       {:error, reason} -> state |> flush_failed(reason) |> noreply()
     end
   end
@@ -1549,17 +1593,30 @@ defmodule TempoDB.Coordinator do
 
   def handle_info({ref, result}, %{job: %{task: ref}} = state) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
-    state |> job_done(result) |> went()
+
+    case result do
+      {:ok, staged} -> state |> staged(:job, staged) |> noreply()
+      {:error, reason} -> state |> job_failed(reason) |> noreply()
+    end
   end
 
   def handle_info({:DOWN, ref, _, _, _}, %{job: %{task: ref}} = state) when is_reference(ref),
-    do: state |> job_done({:error, :worker_crashed}) |> went()
+    do: state |> job_failed(:worker_crashed) |> noreply()
 
-  def handle_info(:maintain, state), do: state |> maintain() |> went()
+  def handle_info({ref, result}, %{commit: %{task: %{ref: ref}}} = state) do
+    Process.demonitor(ref, [:flush])
+    state |> committed(result) |> went()
+  end
+
+  # Nobody knows how far it came.
+  def handle_info({:DOWN, ref, _, _, _}, %{commit: %{task: %{ref: ref}}} = state),
+    do: state |> committed({:error, :uncertain, :worker_crashed}) |> went()
+
+  def handle_info(:maintain, state), do: state |> maintain() |> noreply()
 
   def handle_info(:maintenance_due, state) do
     Process.send_after(self(), :maintenance_due, state.options.maintenance_interval)
-    %{state | paused: false} |> maintain() |> went()
+    %{state | paused: false} |> maintain() |> noreply()
   end
 
   def handle_info({:read_timeout, lease}, state), do: state |> release(lease) |> noreply()
@@ -1614,6 +1671,19 @@ defmodule TempoDB.Coordinator do
 
   def handle_info(_, state), do: {:noreply, state}
 
+  # The files of a flush or a job are there. Neither has a task from here on.
+  defp staged(state, :flush, staged),
+    do: queue(%{state | frozen: %{state.frozen | task: :staged}}, {:flush, staged})
+
+  defp staged(state, :job, staged),
+    do: queue(%{state | job: %{state.job | task: :staged}}, {:job, staged})
+
+  # A flush goes first: it frees memory and logs.
+  defp queue(state, {:flush, _} = flush),
+    do: publish_next(%{state | queue: [flush | state.queue]})
+
+  defp queue(state, {:job, _} = job), do: publish_next(%{state | queue: state.queue ++ [job]})
+
   defp went({:ok, state}), do: noreply(state)
   defp went({:stop, reason, state}), do: stop(reason, state)
 
@@ -1623,7 +1693,8 @@ defmodule TempoDB.Coordinator do
   end
 
   @impl true
-  def terminate(_reason, state) do
+  def terminate(reason, state) do
+    end_commit(state.commit, reason)
     # Workers first: nothing of this instance may touch the directory without the lock.
     if Process.alive?(state.workers), do: Supervisor.stop(state.workers, :shutdown)
     if state.job, do: Checkpoint.clean(state.disk, state.root, state.job.id)
@@ -1645,6 +1716,13 @@ defmodule TempoDB.Coordinator do
       GenServer.reply(state.closing.from, List.first(errors, :ok))
     end
   end
+
+  # What it is about to do would come after the lock is gone. So it may finish, unless the lock is gone already.
+  defp end_commit(nil, _), do: :ok
+  defp end_commit(%{task: task}, {:shutdown, :lock_lost}), do: Task.shutdown(task, :brutal_kill)
+
+  defp end_commit(%{task: task}, _),
+    do: Task.yield(task, @end_commit) || Task.shutdown(task, :brutal_kill)
 
   # Crash reports would otherwise print messages with points in them.
   @impl true
