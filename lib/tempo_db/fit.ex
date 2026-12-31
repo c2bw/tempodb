@@ -1,8 +1,9 @@
 defmodule TempoDB.Fit do
   @moduledoc false
   # Checks the entries of a batch, puts them in the order of their schemas, and encodes them for the log. This is for
-  # points whose measurements have exactly their columns, in the process that writes. Everything else is left to the
-  # slower way, `:fallback`, which also makes all errors.
+  # points whose measurements have all of their columns, in the process that writes. A point may lack some of those of its
+  # measurement, if the options allow that. Everything else is left to the slower way, `:fallback`, which also makes all
+  # errors.
   #
   # `TempoDB.Native` does the same for larger batches, and must give the same. See test/unit/fit_test.exs.
 
@@ -12,6 +13,9 @@ defmodule TempoDB.Fit do
   @max_i64 0x7FFFFFFFFFFFFFFF
   @first_time Plan.first_time()
   @last_time DateTime.to_unix(~U[9999-12-31 23:59:59.999999Z], :microsecond)
+
+  # The length of a tag that is absent, see `TempoDB.Storage.Codec`.
+  @absent 0xFFFFFFFF
 
   # For fewer points Elixir is as fast, as another scheduler has to take over for the library.
   @native_points 100
@@ -36,7 +40,7 @@ defmodule TempoDB.Fit do
   def native(entries, ids, schemas, options) do
     limits =
       {options.max_batch_points, options.max_string_bytes, @first_time, @last_time,
-       Point.overhead(0), Point.overhead(1) - Point.overhead(0)}
+       Point.overhead(0), Point.overhead(1) - Point.overhead(0), lacking(options)}
 
     case Native.fit_batch(entries, ids, schemas, limits, nil) do
       # A point has no time. The clock may be a function of the user, so it is asked here, and once for a batch.
@@ -53,6 +57,20 @@ defmodule TempoDB.Fit do
 
       done ->
         done
+    end
+  end
+
+  # Points can lack columns only in schemas of at most so many tags and fields. Larger ones, from before the options had
+  # these limits, are an error then.
+  defp lacking(%{schema_changes: :additive, max_tags: tags, max_fields: fields}),
+    do: {tags, fields}
+
+  defp lacking(_), do: nil
+
+  defp lacking?(limits, t_count, f_count) do
+    case lacking(limits) do
+      {max_tags, max_fields} -> t_count <= max_tags and f_count <= max_fields
+      nil -> false
     end
   end
 
@@ -168,8 +186,7 @@ defmodule TempoDB.Fit do
 
   defp resolve_schema(_, _, _, _), do: :fallback
 
-  # The value of a column in a map. Its name can also be an atom there. If the map has as many names as the schema and all
-  # of those are found, then it has no other, and none twice.
+  # The value of a column in a map. Its name can also be an atom there.
   defp value(map, name) do
     case map do
       %{^name => value} -> {:ok, value}
@@ -182,15 +199,15 @@ defmodule TempoDB.Fit do
 
   # Fast specialized path: 1 string tag + 1 float64 field (the dominant time-series shape).
   defp fit_entry(
-         {_, fields_map, opts},
-         %Schema{id: id, tags: [tk], fields: [{fk, :float64}]},
+         {_, fields_map, opts} = entry,
+         %Schema{id: id, tags: [tk], fields: [{fk, :float64}]} = schema,
          now,
          limits,
          payload
        )
        when is_map(fields_map) and not is_struct(fields_map) and map_size(fields_map) == 1 do
     with {:ok, tags_map, time, now} <- fast_opts(opts, now, limits),
-         true <- is_map(tags_map) and not is_struct(tags_map) and map_size(tags_map) == 1,
+         true <- (is_map(tags_map) and map_size(tags_map) == 1) || {:general, now},
          {:ok, tv} <- value(tags_map, tk),
          true <-
            is_binary(tv) and byte_size(tv) <= limits.max_string_bytes and
@@ -214,12 +231,17 @@ defmodule TempoDB.Fit do
           {:fallback, now}
       end
     else
+      # It may lack its tag.
+      {:general, now} -> fit_general(entry, schema, now, limits, payload)
       _ -> {:fallback, now}
     end
   end
 
+  defp fit_entry(entry, schema, now, limits, payload),
+    do: fit_general(entry, schema, now, limits, payload)
+
   # General known-schema fast path for any tag/field arity and types.
-  defp fit_entry(entry, %Schema{id: id, tags: s_tags, fields: s_fields}, now, limits, payload) do
+  defp fit_general(entry, %Schema{id: id, tags: s_tags, fields: s_fields}, now, limits, payload) do
     {fields_map, opts} =
       case entry do
         {_, f, o} -> {f, o}
@@ -229,21 +251,26 @@ defmodule TempoDB.Fit do
     t_count = length(s_tags)
     f_count = length(s_fields)
 
-    with true <-
-           is_map(fields_map) and not is_struct(fields_map) and map_size(fields_map) == f_count,
+    with true <- is_map(fields_map) and not is_struct(fields_map) and map_size(fields_map) > 0,
+         no_fields = f_count - map_size(fields_map),
+         true <- no_fields == 0 or (no_fields > 0 and lacking?(limits, t_count, f_count)),
          {:ok, tags_map, time, now} <- fast_opts(opts, now, limits),
-         true <- is_map(tags_map) and not is_struct(tags_map) and map_size(tags_map) == t_count,
+         true <- is_map(tags_map) and not is_struct(tags_map),
+         no_tags = t_count - map_size(tags_map),
+         true <- no_tags == 0 or (no_tags > 0 and lacking?(limits, t_count, f_count)),
          {:ok, payload, str_bytes} <-
            fit_known_tags(
              s_tags,
              tags_map,
              limits,
              <<payload::binary, id::32, time::signed-64>>,
-             0
+             0,
+             no_tags
            ),
          {:ok, payload, str_bytes} <-
-           fit_known_fields(s_fields, fields_map, limits, payload, str_bytes) do
-      {:ok, time, Point.overhead(t_count + f_count) + str_bytes, payload, now}
+           fit_known_fields(s_fields, fields_map, limits, payload, str_bytes, no_fields) do
+      columns = map_size(tags_map) + map_size(fields_map)
+      {:ok, time, Point.overhead(columns) + str_bytes, payload, now}
     else
       _ -> {:fallback, now}
     end
@@ -275,10 +302,12 @@ defmodule TempoDB.Fit do
 
   defp valid_time?(t), do: t >= @first_time and t <= @last_time
 
-  defp fit_known_tags([], _map, _limits, payload, bytes),
+  # `lacks` is how many names fewer than the schema the map has. If just so many are not found, then it has no others, and
+  # none twice.
+  defp fit_known_tags([], _map, _limits, payload, bytes, 0),
     do: {:ok, payload, bytes}
 
-  defp fit_known_tags([k | ks], map, limits, payload, bytes) do
+  defp fit_known_tags([k | ks], map, limits, payload, bytes, lacks) do
     case value(map, k) do
       {:ok, v} when is_binary(v) ->
         len = byte_size(v)
@@ -289,36 +318,42 @@ defmodule TempoDB.Fit do
             map,
             limits,
             <<payload::binary, len::32, v::binary>>,
-            bytes + len
+            bytes + len,
+            lacks
           )
         else
           :fallback
         end
+
+      :error when lacks > 0 ->
+        fit_known_tags(ks, map, limits, <<payload::binary, @absent::32>>, bytes, lacks - 1)
 
       _ ->
         :fallback
     end
   end
 
-  defp fit_known_fields([], _map, _limits, payload, bytes),
+  defp fit_known_tags(_, _, _, _, _, _), do: :fallback
+
+  defp fit_known_fields([], _map, _limits, payload, bytes, 0),
     do: {:ok, payload, bytes}
 
-  defp fit_known_fields([{k, type} | fs], map, limits, payload, bytes) do
+  defp fit_known_fields([{k, type} | fs], map, limits, payload, bytes, lacks) do
     case value(map, k) do
       {:ok, nil} ->
-        fit_known_fields(fs, map, limits, <<payload::binary, 0>>, bytes)
+        fit_known_fields(fs, map, limits, <<payload::binary, 0>>, bytes, lacks)
 
       {:ok, v} when type == :float64 and is_float(v) ->
-        fit_known_fields(fs, map, limits, <<payload::binary, 1, v::float-64>>, bytes)
+        fit_known_fields(fs, map, limits, <<payload::binary, 1, v::float-64>>, bytes, lacks)
 
       {:ok, v} when type == :int64 and is_integer(v) and v >= @min_i64 and v <= @max_i64 ->
-        fit_known_fields(fs, map, limits, <<payload::binary, 1, v::signed-64>>, bytes)
+        fit_known_fields(fs, map, limits, <<payload::binary, 1, v::signed-64>>, bytes, lacks)
 
       {:ok, true} when type == :boolean ->
-        fit_known_fields(fs, map, limits, <<payload::binary, 1, 1>>, bytes)
+        fit_known_fields(fs, map, limits, <<payload::binary, 1, 1>>, bytes, lacks)
 
       {:ok, false} when type == :boolean ->
-        fit_known_fields(fs, map, limits, <<payload::binary, 1, 0>>, bytes)
+        fit_known_fields(fs, map, limits, <<payload::binary, 1, 0>>, bytes, lacks)
 
       {:ok, v} when type == :string and is_binary(v) ->
         len = byte_size(v)
@@ -329,14 +364,20 @@ defmodule TempoDB.Fit do
             map,
             limits,
             <<payload::binary, 1, len::32, v::binary>>,
-            bytes + len
+            bytes + len,
+            lacks
           )
         else
           :fallback
         end
 
+      :error when lacks > 0 ->
+        fit_known_fields(fs, map, limits, <<payload::binary, 0>>, bytes, lacks - 1)
+
       _ ->
         :fallback
     end
   end
+
+  defp fit_known_fields(_, _, _, _, _, _), do: :fallback
 end

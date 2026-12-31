@@ -175,6 +175,78 @@ defmodule TempoDB.FitTest do
     end
   end
 
+  describe "points that lack columns" do
+    @wide [tags: %{"a" => "1"}, timestamp: 1]
+
+    test "have nothing there, and count for less" do
+      entries = [
+        cpu(%{}, %{"v" => 1.5}),
+        {"cpu", %{"v" => 1.5}},
+        {"wide é", %{"b" => true}, @wide},
+        {"wide é", %{:f => 1.5, "s" => nil}, [timestamp: 1, tags: %{z: "é"}]},
+        {"wide é", %{i: 1}, [timestamp: 1]}
+      ]
+
+      assert {:fitted, 5, bytes, %{1 => 1, 7 => 3}, payload, %{1 => 5, 7 => 1}} = fit(entries)
+      # Of columns that are given, also if they are nil.
+      assert bytes == 5 * 240 + 24 * (1 + 1 + 2 + 3 + 1) + 3
+
+      assert rows(payload, 5) == [
+               {1, 5, {nil}, {1.5}},
+               {1, 1_000, {nil}, {1.5}},
+               {7, 1, {nil, "1"}, {nil, nil, true, nil}},
+               {7, 1, {"é", nil}, {nil, nil, nil, 1.5}},
+               {7, 1, {nil, nil}, {nil, 1, nil, nil}}
+             ]
+    end
+
+    test "are left to the slower way if there is more to them" do
+      for fields <- [
+            %{},
+            %{"new" => 1},
+            %{"i" => 1, "new" => 1},
+            %{"i" => 1, "new" => nil},
+            %{"i" => 1.5},
+            # Twice, and still fewer than the schema has.
+            %{:i => 1, "i" => 1},
+            %{:i => 1, "i" => 1, "b" => true, "f" => 1.0},
+            %{"i" => 1, 1 => 1}
+          ] do
+        assert {:fallback, _} = fit([{"wide é", fields, @wide}])
+      end
+
+      for tags <- [
+            %{"new" => "x"},
+            %{:a => "x", "a" => "x"},
+            %{"a" => nil},
+            nil,
+            [],
+            ~D[2024-01-01]
+          ] do
+        assert {:fallback, _} = fit([{"wide é", %{"i" => 1}, [tags: tags, timestamp: 1]}])
+      end
+    end
+
+    test "are errors with a fixed schema, or one that is beyond the limits by now" do
+      whole = %{"s" => "", "i" => 1, "b" => true, "f" => 1.0}
+      tags = %{"a" => "", "z" => ""}
+
+      for options <- [[schema_changes: :fixed], [max_tags: 1], [max_fields: 3]] do
+        options = options(options)
+        assert {:fallback, _} = fit([{"wide é", %{"i" => 1}, @wide}], options)
+        assert {:fallback, _} = fit([{"wide é", whole, @wide}], options)
+
+        assert {:fallback, _} =
+                 fit([{"wide é", %{"i" => 1}, [tags: tags, timestamp: 1]}], options)
+
+        assert {:fallback, _} = slowly([{"wide é", %{"i" => 1}, @wide}], options)
+      end
+
+      options = options(max_tags: 2, max_fields: 4)
+      assert {:fitted, 1, _, _, _, _} = fit([{"wide é", %{"i" => 1}, @wide}], options)
+    end
+  end
+
   describe "everything else is left to the slower way" do
     test "whatever is wrong, at any place in the batch" do
       good = cpu(%{"host" => "a"}, %{"v" => 1.0})
@@ -207,7 +279,8 @@ defmodule TempoDB.FitTest do
         cpu(%{"host" => <<1::7>>}, v),
         cpu(%{"host" => :a}, v),
         cpu(%{"host" => nil}, v),
-        cpu(%{}, v),
+        # It lacks the tag, and has another.
+        cpu(%{"x" => "a"}, v),
         cpu(%{"host" => "a", "x" => "b"}, v),
         cpu([{"host", "a"}], v),
         cpu(nil, v),
@@ -312,15 +385,25 @@ defmodule TempoDB.FitTest do
   defp atoms(map, false), do: map
   defp atoms(map, true), do: Map.new(map, fn {name, value} -> {String.to_atom(name), value} end)
 
-  # What the slower way stores, which must be the same.
+  # What the slower way makes of a batch, as `Fit` returns it, if that takes no new version of a schema.
   defp slowly(entries, options) do
-    for {entry, seq} <- Enum.with_index(entries, 1), reduce: <<0::16>> do
-      payload ->
-        {measurement, fields, opts} = entry
-        {:ok, point, _} = Point.normalize(measurement, fields, opts, 1_000, options)
-        {:ok, schema, tags, fields} = Schema.fit(@schemas[@ids[elem(point, 0)]], point, options)
-        Codec.row(payload, schema.id, {{elem(point, 1), seq}, tags, fields})
-    end
+    start = {:fitted, 0, 0, %{}, <<0::16>>, %{}}
+
+    Enum.reduce_while(entries, start, fn {measurement, fields, opts}, done ->
+      {:fitted, count, sum, versions, payload, firsts} = done
+
+      with {:ok, {name, time, _, _} = point, bytes} <-
+             Point.normalize(measurement, fields, opts, 1_000, options),
+           %{id: id} = schema <- @schemas[@ids[name]],
+           {:ok, ^schema, tags, fields} <- Schema.fit(schema, point, options) do
+        payload = Codec.row(payload, id, {{time, count + 1}, tags, fields})
+        versions = Map.put(versions, id, schema.version)
+        firsts = Map.update(firsts, id, time, &min(&1, time))
+        {:cont, {:fitted, count + 1, sum + bytes, versions, payload, firsts}}
+      else
+        other -> {:halt, {:fallback, other}}
+      end
+    end)
   end
 
   defp value(:float64), do: float()
@@ -330,8 +413,58 @@ defmodule TempoDB.FitTest do
 
   property "random batches give the same in both ways" do
     check all(entries <- list_of(entry(), max_length: 60), max_runs: 150) do
-      with {:fitted, _, _, _, payload, _} <- fit(entries),
-           do: assert(payload == slowly(entries, options()))
+      with {:fitted, _, _, _, _, _} = done <- fit(entries),
+           do: assert(bytes(done) == bytes(slowly(entries, options())))
+    end
+  end
+
+  # Some columns of an entry, and at times one that is new, or one of them under both of its names.
+  defp partial do
+    gen all(
+          {measurement, fields, opts} <- entry(),
+          fields <- some(fields),
+          tags <- some(opts[:tags]),
+          more <-
+            frequency([{60, constant(%{})}, {1, constant(%{"w" => 1})}, {1, constant(%{i: 1})}])
+        ) do
+      {measurement, Map.merge(fields, more), Keyword.replace(opts, :tags, tags)}
+    end
+  end
+
+  defp some(map) do
+    names = Map.keys(map)
+    kept = frequency([{3, constant(true)}, {2, constant(false)}])
+
+    map(fixed_list(Enum.map(names, fn _ -> kept end)), fn kept ->
+      left = for {name, true} <- Enum.zip(names, kept), do: name
+      # A point without any field is an error, which should not end most batches.
+      if left == [] and :erlang.phash2(map, 20) > 0, do: map, else: Map.take(map, left)
+    end)
+  end
+
+  property "random points that lack columns give the same as the slower way" do
+    check all(entries <- list_of(partial(), max_length: 30), max_runs: 400) do
+      done = fit(entries)
+      wanted = slowly(entries, options())
+
+      # Neither way takes a batch that the other one refuses.
+      case wanted do
+        {:fallback, _} -> assert {:fallback, _} = done
+        _ -> assert bytes(done) == bytes(wanted)
+      end
+    end
+  end
+
+  # Here the columns are in the order of their names, as a fixed schema always has them.
+  property "with a fixed schema, only points with all columns fit" do
+    options = options(schema_changes: :fixed)
+    simple = filter(partial(), &(elem(&1, 0) not in ["wide é", :"wide é"]))
+
+    check all(entries <- list_of(simple, max_length: 4), max_runs: 200) do
+      case slowly(entries, options) do
+        {:fallback, _} -> assert {:fallback, _} = fit(entries, options)
+        wanted -> assert bytes(fit(entries, options)) == bytes(wanted)
+      end
     end
   end
 end

@@ -31,8 +31,9 @@ Not a goal: small writes. They wait for `fsync`, which no code of ours makes fas
 - **One crate**, `native/tempo_db_nif`, behind `TempoDB.Native`. It has no `unsafe` code.
 - **The Elixir code for a batch stays**, for small batches, and for every batch with something unusual in it: new columns,
   wrong types. Names as atoms and a `DateTime` were left to it too, until a profile showed that 10,000 such points took
-  86 ms and others 19. Now both ways take them. So only Elixir makes errors, and only Rust's answers for good batches must
-  equal those of Elixir.
+  86 ms and others 19. Now both ways take them. The same goes for points that lack known columns, if the schema may change:
+  one of them made a batch of 10,000 several times slower, and the coordinator did that work. So only Elixir makes errors, and
+  only Rust's answers for good batches must equal those of Elixir.
 - **Without the library no database opens**, since [points in memory](design-native-buffer.md) are in it. The module
   itself loads, and the application logs a warning.
 - **Schedulers.** The function runs on dirty CPU schedulers, as a batch can take milliseconds.

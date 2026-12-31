@@ -37,8 +37,11 @@ pub enum Type {
     Bool,
 }
 
-/// `{max_batch_points, max_string_bytes, first_time, last_time, bytes of a point, bytes of a column}`
-type Limits = (usize, usize, i64, i64, usize, usize);
+/// Points can lack columns in schemas of at most so many tags and fields, or in none.
+type Lacks = Option<(usize, usize)>;
+
+/// `{max_batch_points, max_string_bytes, first_time, last_time, bytes of a point, bytes of a column, lacks}`
+type Limits = (usize, usize, i64, i64, usize, usize, Lacks);
 
 /// The name of a column as a string and, if there is such an atom, as an atom.
 #[derive(Clone, Copy)]
@@ -62,22 +65,50 @@ impl<'a> Name<'a> {
         })
     }
 
-    /// Its value in a map. If the map has as many names as are looked up and all are there, then it has no other, and
-    /// none twice.
-    fn value(&self, map: Term<'a>, atoms: &mut bool) -> Fit<Term<'a>> {
+    /// Its value in a map.
+    fn value(&self, map: Term<'a>, atoms: &mut bool) -> Option<Term<'a>> {
         // Mostly all names of a batch are of one kind.
         let as_atom = || self.atom.and_then(|atom| map.map_get(atom).ok());
         let as_text = || map.map_get(self.text).ok();
 
         if *atoms && let Some(value) = as_atom() {
-            return Ok(value);
+            return Some(value);
         }
         if let Some(value) = as_text() {
             *atoms = false;
-            return Ok(value);
+            return Some(value);
         }
-        *atoms = true;
-        as_atom().ok_or(Stop::Fallback)
+        if *atoms {
+            return None;
+        }
+        let value = as_atom();
+        *atoms = value.is_some();
+        value
+    }
+}
+
+/// How many names fewer than the schema a map has. If just so many are not found, then it has no others, and none twice.
+struct Lacking(usize);
+
+impl Lacking {
+    fn new(columns: usize, given: usize, allowed: bool) -> Fit<Self> {
+        match columns.checked_sub(given) {
+            Some(names) if names == 0 || allowed => Ok(Lacking(names)),
+            _ => Err(Stop::Fallback),
+        }
+    }
+
+    fn one(&mut self) -> Fit<()> {
+        self.0 = self.0.checked_sub(1).ok_or(Stop::Fallback)?;
+        Ok(())
+    }
+
+    fn end(self) -> Fit<()> {
+        if self.0 == 0 {
+            Ok(())
+        } else {
+            Err(Stop::Fallback)
+        }
     }
 }
 
@@ -88,15 +119,17 @@ struct Known<'a> {
     version: Term<'a>,
     tags: Vec<Name<'a>>,
     fields: Vec<(Name<'a>, Type)>,
+    /// Whether its points can lack columns.
+    lacking: bool,
     /// Whether the last map had atoms as names.
     atoms: bool,
     first: i64,
 }
 
 impl<'a> Known<'a> {
-    fn new(id: Term<'a>, schema: Term<'a>) -> Fit<Self> {
+    fn new(id: Term<'a>, schema: Term<'a>, lacks: Lacks) -> Fit<Self> {
         let fields: Vec<(Term, Atom)> = schema.map_get(atoms::fields())?.decode()?;
-        let fields = fields
+        let fields: Vec<_> = fields
             .into_iter()
             .map(|(name, kind)| Ok((Name::new(name)?, kind_of(kind)?)))
             .collect::<Fit<_>>()?;
@@ -106,6 +139,9 @@ impl<'a> Known<'a> {
             id,
             number: id.decode()?,
             version: schema.map_get(atoms::version())?,
+            lacking: lacks.is_some_and(|(most_tags, most_fields)| {
+                tags.len() <= most_tags && fields.len() <= most_fields
+            }),
             tags: tags.into_iter().map(Name::new).collect::<Fit<_>>()?,
             fields,
             atoms: false,
@@ -166,7 +202,7 @@ fn fit<'a>(
     limits: Limits,
     now: Term<'a>,
 ) -> Fit<Term<'a>> {
-    let (max_points, max_string, first_time, last_time, point_bytes, column_bytes) = limits;
+    let (max_points, max_string, first_time, last_time, point_bytes, column_bytes, lacks) = limits;
     let max_string = max_string.min(ABSENT - 1);
     let common = Common {
         nil: atoms::nil().encode(env),
@@ -215,7 +251,7 @@ fn fit<'a>(
                         let mut text = NewBinary::new(env, name.len());
                         text.as_mut_slice().copy_from_slice(&name);
                         let id = ids.map_get(Term::from(text))?;
-                        known.push(Known::new(id, schemas.map_get(id)?)?);
+                        known.push(Known::new(id, schemas.map_get(id)?, lacks)?);
                         places.insert(name, known.len() - 1);
                         known.len() - 1
                     }
@@ -225,10 +261,12 @@ fn fit<'a>(
         last = Some((measurement, place));
         let schema = &mut known[place];
 
-        // With as many names as the schema, and each of those, a map has no others. So it is no struct either.
-        if fields.map_size()? != schema.fields.len() {
+        // A map with only names of the schema is no struct either.
+        let given = fields.map_size()?;
+        if given == 0 {
             return Err(Stop::Fallback);
         }
+        let mut no_fields = Lacking::new(schema.fields.len(), given, schema.lacking)?;
 
         let (tags, time) = options_of(options, &common)?;
         let micros = match time {
@@ -238,28 +276,40 @@ fn fit<'a>(
             None => now.decode()?,
         };
 
-        if micros < first_time || micros > last_time || tags.map_size()? != schema.tags.len() {
+        if micros < first_time || micros > last_time {
             return Err(Stop::Fallback);
         }
+        let mut no_tags = Lacking::new(schema.tags.len(), tags.map_size()?, schema.lacking)?;
+        let given = given + tags.map_size()?;
 
         schema.first = schema.first.min(micros);
         payload.extend_from_slice(&schema.number.to_be_bytes());
         payload.extend_from_slice(&micros.to_be_bytes());
-        bytes += point_bytes + column_bytes * (schema.tags.len() + schema.fields.len());
+        bytes += point_bytes + column_bytes * given;
 
         let mut atoms = schema.atoms;
         for name in &schema.tags {
-            bytes += text(&mut payload, name.value(tags, &mut atoms)?, max_string)?;
+            match name.value(tags, &mut atoms) {
+                Some(value) => bytes += text(&mut payload, value, max_string)?,
+                None => {
+                    no_tags.one()?;
+                    payload.extend_from_slice(&(ABSENT as u32).to_be_bytes());
+                }
+            }
         }
+        no_tags.end()?;
         for (name, kind) in &schema.fields {
-            bytes += field(
-                &mut payload,
-                name.value(fields, &mut atoms)?,
-                *kind,
-                max_string,
-                &common,
-            )?;
+            match name.value(fields, &mut atoms) {
+                Some(value) => {
+                    bytes += field(&mut payload, value, *kind, max_string, &common)?;
+                }
+                None => {
+                    no_fields.one()?;
+                    payload.push(0);
+                }
+            }
         }
+        no_fields.end()?;
         schema.atoms = atoms;
         count += 1;
     }
