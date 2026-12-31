@@ -1357,7 +1357,24 @@ defmodule TempoDB.Storage.Vortex do
   def zip([], rows), do: List.duplicate({}, rows)
   def zip([only], _rows), do: Enum.map(only, &{&1})
   def zip([a, b], _rows), do: Enum.zip(a, b)
+  # `Enum.zip/1` takes several times as long for these.
+  def zip([a, b, c], _rows), do: tuples(a, b, c)
+  def zip([a, b, c, d], _rows), do: tuples(a, b, c, d)
+  def zip([a, b, c, d, e], _rows), do: tuples(a, b, c, d, e)
   def zip(columns, _rows), do: Enum.zip(columns)
+
+  defp tuples([a | as], [b | bs], [c | cs]), do: [{a, b, c} | tuples(as, bs, cs)]
+  defp tuples([], [], []), do: []
+
+  defp tuples([a | as], [b | bs], [c | cs], [d | ds]),
+    do: [{a, b, c, d} | tuples(as, bs, cs, ds)]
+
+  defp tuples([], [], [], []), do: []
+
+  defp tuples([a | as], [b | bs], [c | cs], [d | ds], [e | es]),
+    do: [{a, b, c, d, e} | tuples(as, bs, cs, ds, es)]
+
+  defp tuples([], [], [], [], []), do: []
 
   defp join([time | times], [seq | seqs], [tag | tags], [field | fields]),
     do: [{{time, seq}, tag, field} | join(times, seqs, tags, fields)]
