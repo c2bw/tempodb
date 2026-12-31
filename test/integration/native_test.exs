@@ -3,15 +3,15 @@ defmodule TempoDB.NativeTest do
   # One test takes the library away from all.
   use ExUnit.Case, async: false
 
-  alias TempoDB.{Client, Fit, Native}
+  alias TempoDB.{Catalog, Client, Fit, Native}
 
   @moduletag :tmp_dir
   @bucket 300_000_000
 
   defp context(db) do
     {:ok, context} = Client.context(db)
-    [{:current, epoch}] = :ets.lookup(context.epoch, :current)
-    {context, epoch}
+    {_, header} = Catalog.current(context.epoch)
+    {context, header}
   end
 
   defp eventually(fun, tries \\ 300) do
@@ -49,14 +49,15 @@ defmodule TempoDB.NativeTest do
   test "a batch that was made for an older schema gets the new columns", %{tmp_dir: dir} do
     {:ok, db} = TempoDB.open(dir, flush_interval: :infinity)
     :ok = TempoDB.write(db, "m", %{a: 1}, tags: %{host: "x"}, timestamp: 1)
-    {context, old} = context(db)
+    {context, _} = context(db)
+    old = Catalog.schema(context.epoch, "m")
     :ok = TempoDB.write(db, "m", %{a: 2, b: 2.5}, tags: %{host: "x", zone: "z"}, timestamp: 2)
 
     entries =
       for t <- 3..4, do: {"m", %{"a" => t}, [tags: %{"host" => "y"}, timestamp: t]}
 
     {:fitted, 2, bytes, versions, payload, first} =
-      Fit.elixir(entries, old.ids, old.schemas, context.options)
+      Fit.elixir(entries, %{"m" => old.id}, %{old.id => old}, context.options)
 
     assert versions == %{1 => 1}
     request = {:write_fitted, versions, 2, bytes, payload, first}

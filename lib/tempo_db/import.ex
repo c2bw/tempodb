@@ -8,7 +8,7 @@ defmodule TempoDB.Import do
   # Checking takes several processes. While one batch is written, four others read what comes next. They also fit the
   # points to the schema and encode them for the log, which would otherwise take most of the time of the instance.
 
-  alias TempoDB.{Client, Options, Point, Schema, Telemetry}
+  alias TempoDB.{Catalog, Client, Options, Point, Schema, Telemetry}
   alias TempoDB.Storage.Codec
   alias TempoDB.Storage.Vortex, as: Adapter
 
@@ -396,10 +396,7 @@ defmodule TempoDB.Import do
   end
 
   defp known(%{epoch: table}, measurement) do
-    case :ets.lookup(table, :current) do
-      [{:current, %{ids: %{^measurement => id}, schemas: schemas}}] -> Map.fetch!(schemas, id)
-      _ -> nil
-    end
+    Catalog.schema(table, measurement)
   rescue
     # The table goes when the instance stops.
     ArgumentError -> nil

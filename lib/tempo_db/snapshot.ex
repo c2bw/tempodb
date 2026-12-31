@@ -6,7 +6,7 @@ defmodule TempoDB.Snapshot do
   # Native handles and counters are kept in the process dictionary under the lease, so that they
   # close whatever way a query ends, and so that queries of one process can overlap.
 
-  alias TempoDB.{Buffer, Client, Options, Plan, Rollup, Schema, Segment}
+  alias TempoDB.{Buffer, Catalog, Client, Options, Plan, Rollup, Schema, Segment}
   alias TempoDB.Storage.Layout
   alias TempoDB.Storage.Vortex, as: Adapter
 
@@ -87,8 +87,8 @@ defmodule TempoDB.Snapshot do
   end
 
   defp seqlock_read(context, epoch_table, seq_ref, lent, plan, lease, readers) do
-    case :ets.lookup(epoch_table, :current) do
-      [{:current, e1}] ->
+    case Catalog.current(epoch_table) do
+      {epoch, e1} ->
         if :atomics.get(seq_ref, 2) == 1 do
           drop_lock_free_lease(lent, seq_ref, lease)
           {:error, :closed}
@@ -104,28 +104,39 @@ defmodule TempoDB.Snapshot do
 
           :ets.insert(lent, {lease, self(), e1.generation, tables_pinned, deadline})
           seq = :atomics.get(seq_ref, 1)
+          found = published(epoch_table, plan)
 
-          case :ets.lookup(epoch_table, :current) do
-            [{:current, %{epoch: epoch}}] when epoch == e1.epoch ->
+          case Catalog.epoch(epoch_table) do
+            ^epoch ->
               if :atomics.get(seq_ref, 2) == 1 do
                 drop_lock_free_lease(lent, seq_ref, lease)
                 {:error, :closed}
               else
-                build_lock_free_snapshot(context, seq_ref, lent, e1, seq, plan, lease, readers)
+                e1
+                |> Map.merge(%{lent: lent, seq_ref: seq_ref, readers: readers, lease: lease})
+                |> build_lock_free_snapshot(found, context, seq, plan)
               end
 
-            [{:current, _}] ->
-              seqlock_read(context, epoch_table, seq_ref, lent, plan, lease, readers)
-
-            [] ->
+            nil ->
               drop_lock_free_lease(lent, seq_ref, lease)
               {:error, :closed}
+
+            _ ->
+              seqlock_read(context, epoch_table, seq_ref, lent, plan, lease, readers)
           end
         end
 
-      [] ->
+      nil ->
         :atomics.sub(seq_ref, 3, 1)
         {:error, :closed}
+    end
+  end
+
+  # Of this measurement only. It counts if the epoch is still the same afterwards.
+  defp published(table, plan) do
+    with {%{id: id} = schema, view} <- Catalog.measurement(table, plan.measurement) do
+      files = if plan.aggregates, do: Catalog.rollup_files(table, id), else: %{}
+      {schema, view, Catalog.segments(table, id), files}
     end
   end
 
@@ -139,61 +150,52 @@ defmodule TempoDB.Snapshot do
     ArgumentError -> :ok
   end
 
-  defp build_lock_free_snapshot(context, seq_ref, lent, e, seq, plan, lease, readers) do
-    case Map.fetch(e.ids, plan.measurement) do
-      {:ok, id} ->
-        options = context.options
-        floor = local_floor(e.floors[id], options, plan.measurement)
+  defp build_lock_free_snapshot(e, nil, _, _, _) do
+    if :ets.take(e.lent, e.lease) != [], do: :atomics.sub(e.seq_ref, 3, 1)
+    {:error, :unknown_measurement}
+  end
 
-        rollups =
-          if plan.aggregates do
-            e.rollups_by_id
-            |> Map.get(id, [])
-            |> Enum.map(&local_rollup_floor(&1, e.rollup_options, options, plan.measurement))
-          else
-            []
-          end
+  defp build_lock_free_snapshot(e, {schema, view, all, files}, context, seq, plan) do
+    options = context.options
+    schemas = view.schemas
+    floor = local_floor(view.floor, options, plan.measurement)
 
-        from = if rollups == [], do: max(plan.from, floor), else: plan.from
-        all = Map.get(e.segments, id, [])
-        schemas = Map.fetch!(e.versions_by_id, id)
+    rollups =
+      if plan.aggregates,
+        do: Enum.map(view.rollups, &local_rollup_floor(&1, options, plan.measurement)),
+        else: []
 
-        segments =
-          Enum.filter(all, fn s ->
-            s.max_ts >= from and s.min_ts < plan.to and
-              not Segment.excludes?(s, Map.fetch!(schemas, s.schema_version).tags, plan.tags)
-          end)
+    from = if rollups == [], do: max(plan.from, floor), else: plan.from
 
-        tables = [{e.active_table, seq} | List.wrap(e.frozen)]
+    segments =
+      Enum.filter(all, fn s ->
+        s.max_ts >= from and s.min_ts < plan.to and
+          not Segment.excludes?(s, Map.fetch!(schemas, s.schema_version).tags, plan.tags)
+      end)
 
-        {:ok,
-         %{
-           schema: Map.fetch!(e.schemas, id),
-           schemas: schemas,
-           floor: floor,
-           rollups: rollups,
-           rollup_files: Rollup.tables(e.rollup_files, rollups),
-           rollup_index: e.rollup_files,
-           considered: length(all),
-           segments: segments,
-           root: e.root,
-           verified: e.verified,
-           last: e.last,
-           handles: e.handles,
-           lent: lent,
-           tables: tables,
-           readers: readers,
-           options: options,
-           lease: lease,
-           owner: context.pid,
-           seq_ref: seq_ref,
-           lock_free?: true
-         }}
-
-      :error ->
-        if :ets.take(lent, lease) != [], do: :atomics.sub(seq_ref, 3, 1)
-        {:error, :unknown_measurement}
-    end
+    {:ok,
+     %{
+       schema: schema,
+       schemas: schemas,
+       floor: floor,
+       rollups: rollups,
+       rollup_files: Rollup.tables(files, rollups),
+       rollup_index: files,
+       considered: length(all),
+       segments: segments,
+       root: e.root,
+       verified: e.verified,
+       last: e.last,
+       handles: e.handles,
+       lent: e.lent,
+       tables: [{e.active_table, seq} | List.wrap(e.frozen)],
+       readers: e.readers,
+       options: options,
+       lease: e.lease,
+       owner: context.pid,
+       seq_ref: e.seq_ref,
+       lock_free?: true
+     }}
   end
 
   defp local_floor(known, options, measurement) do
@@ -205,8 +207,12 @@ defmodule TempoDB.Snapshot do
     end
   end
 
-  defp local_rollup_floor(rollup, rollup_options, options, measurement) do
-    case Map.get(rollup_options, {measurement, rollup.window}) do
+  # A rollup can be there without being in the options.
+  defp local_rollup_floor(rollup, options, measurement) do
+    case Enum.find(
+           options.rollups,
+           &(&1.measurement == measurement and &1.window == rollup.window)
+         ) do
       %{retention: length} when is_integer(length) ->
         floor = Rollup.round_up(options.clock.() - length, rollup.window)
         %{rollup | floor: max(rollup.floor, floor)}

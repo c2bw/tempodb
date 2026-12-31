@@ -7,7 +7,19 @@ defmodule TempoDB.Coordinator do
   use GenServer
   require Logger
 
-  alias TempoDB.{Buffer, Compaction, Native, Options, Plan, Rollup, Schema, Segment, Telemetry}
+  alias TempoDB.{
+    Buffer,
+    Catalog,
+    Compaction,
+    Native,
+    Options,
+    Plan,
+    Rollup,
+    Schema,
+    Segment,
+    Telemetry
+  }
+
   alias TempoDB.Storage.{Checkpoint, Codec, Disk, Layout, Lock, Manifest, Recovery, Tables, WAL}
   alias TempoDB.Storage.Vortex, as: Adapter
 
@@ -79,7 +91,7 @@ defmodule TempoDB.Coordinator do
     # Open Vortex file handles for immutable segments, closed when obsolete and unpinned.
     handles = :ets.new(:handles, [:set, :public, read_concurrency: true])
     # Published immutable view for lock-free reader snapshots.
-    epoch = :ets.new(:epoch, [:set, :protected, read_concurrency: true])
+    epoch = Catalog.new()
     # The leases that count, for readers that want to know why something is gone.
     lent = :ets.new(:lent, [:set, :public, read_concurrency: true, write_concurrency: true])
     buffered = :atomics.new(1, [])
@@ -118,6 +130,8 @@ defmodule TempoDB.Coordinator do
       handles: handles,
       epoch_table: epoch,
       epoch: 0,
+      # The rows of the last publication, see TempoDB.Catalog.
+      published: %{},
       lent: lent,
       buffered: buffered,
       seq_ref: seq_ref,
@@ -1323,28 +1337,35 @@ defmodule TempoDB.Coordinator do
         {table, last_seq}
       end
 
-    snapshot_epoch = %{
-      epoch: epoch_id,
+    header = %{
       generation: state.manifest.generation,
       root: state.root,
       verified: state.verified,
       last: state.last,
       handles: state.handles,
-      lent: state.lent,
       active_table: state.active.table,
-      frozen: frozen,
-      ids: state.ids,
-      schemas: state.schemas,
-      versions_by_id: by_measurement(state.versions),
-      segments: state.segments,
-      rollups_by_id: Enum.group_by(state.rollups, & &1.measurement_id),
-      rollup_files: state.rollup_files,
-      floors: state.floors,
-      rollup_options: if(state.rollups != [], do: rollup_options(state), else: %{})
+      frozen: frozen
     }
 
-    :ets.insert(state.epoch_table, {:current, snapshot_epoch})
-    %{state | epoch: epoch_id}
+    versions = by_measurement(state.versions)
+    rollups = Enum.group_by(state.rollups, & &1.measurement_id)
+
+    measurements =
+      for {id, schema} <- state.schemas do
+        rollups = Map.get(rollups, id, [])
+
+        %{
+          schema: schema,
+          segments: Map.get(state.segments, id, []),
+          rollup_files: Map.take(state.rollup_files, Enum.map(rollups, & &1.id)),
+          view: %{schemas: Map.fetch!(versions, id), floor: state.floors[id], rollups: rollups}
+        }
+      end
+
+    published =
+      Catalog.publish(state.epoch_table, epoch_id, header, measurements, state.published)
+
+    %{state | epoch: epoch_id, published: published}
   end
 
   defp update_reclaim_flag(state) do

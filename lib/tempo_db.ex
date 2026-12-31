@@ -79,6 +79,7 @@ defmodule TempoDB do
 
   alias TempoDB.{
     Backup,
+    Catalog,
     Client,
     Coordinator,
     Fit,
@@ -265,10 +266,8 @@ defmodule TempoDB do
          options: limits
        })
        when is_binary(measurement) do
-    case :ets.lookup(epoch_table, :current) do
-      [{:current, %{ids: %{^measurement => id}, schemas: schemas}}] ->
-        schema = Map.fetch!(schemas, id)
-
+    case Catalog.schema(epoch_table, measurement) do
+      %{} = schema ->
         if map_size(tags_map) == length(schema.tags) and
              map_size(fields_map) == length(schema.fields) do
           with {:ok, tag_lists} <- fetch_column_lists(schema.tags, tags_map),
@@ -666,8 +665,8 @@ defmodule TempoDB do
   defp prepare_batch([], _context), do: {:ok, 0, [], 0}
 
   defp prepare_batch(entries, %{epoch: epoch_table, options: options}) when is_list(entries) do
-    case :ets.lookup(epoch_table, :current) do
-      [{:current, %{ids: ids, schemas: schemas}}] when map_size(ids) > 0 ->
+    case Catalog.schemas(epoch_table, entries, options.max_batch_points) do
+      {ids, schemas} when map_size(ids) > 0 ->
         case Fit.batch(entries, ids, schemas, options) do
           {:fitted, _, _, _, _, _} = fitted ->
             fitted
