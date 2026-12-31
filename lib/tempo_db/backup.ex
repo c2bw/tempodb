@@ -14,9 +14,11 @@ defmodule TempoDB.Backup do
         with :ok <- Client.call(context, :flush, 0, :infinity) do
           Snapshot.with_lease(context, :backup, fn %{root: root, manifest: manifest} = lease ->
             disk = %Disk{hook: context.options.fault_hook}
+            # Queries go on beside it.
+            options = [backup: true, readers: lease.readers + 1]
 
             with {:ok, destination} <- Copy.destination(root, destination),
-                 {:ok, _, summary} <- Copy.run(disk, root, manifest, destination, backup: true) do
+                 {:ok, _, summary} <- Copy.run(disk, root, manifest, destination, options) do
               {:ok, summary}
             else
               error -> Snapshot.explain(error, lease)

@@ -7,7 +7,6 @@ defmodule TempoDB.Offline do
   which must be missing or empty, and which appears only when it is complete.
   """
 
-  alias TempoDB.Segment
   alias TempoDB.Storage.{Copy, Disk, Layout, Lock, Manifest, Recovery, WAL}
   alias TempoDB.Storage.Vortex, as: Adapter
 
@@ -94,7 +93,7 @@ defmodule TempoDB.Offline do
             {:error, reason} <- [Disk.directory(Path.join(root, name))],
             do: reason
 
-      files = for {_, {:error, reason}} <- check_files(root, manifest), do: reason
+      files = for {_, {:error, reason}} <- Copy.check_tables(manifest, root, 1), do: reason
       log = read_log(root, manifest)
 
       case directories ++ Enum.map(packs, &elem(&1, 1)) ++ files ++ List.wrap(log.error) do
@@ -117,11 +116,6 @@ defmodule TempoDB.Offline do
     end
   end
 
-  defp check_files(root, manifest) do
-    for segment <- manifest.segments,
-        do: {segment, Segment.check_fully(root, segment, Copy.schema(manifest, segment))}
-  end
-
   @doc """
   Writes a new database from what is intact in a damaged one.
 
@@ -142,7 +136,9 @@ defmodule TempoDB.Offline do
       with {:ok, destination} <- Copy.destination(root, destination),
            {:ok, manifest, packs, problem} <- best_manifest(root) do
         {whole, broken} =
-          root |> check_files(manifest) |> Enum.split_with(fn {_, result} -> result == :ok end)
+          manifest
+          |> Copy.check_tables(root, 1)
+          |> Enum.split_with(fn {_, result} -> result == :ok end)
 
         {kept, _, _} =
           Manifest.settle(manifest, %{manifest | segments: Enum.map(whole, &elem(&1, 0))})

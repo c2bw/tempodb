@@ -9,6 +9,7 @@ defmodule TempoDB.Reader do
     Downsample,
     Export,
     Merge,
+    Parallel,
     Plan,
     Points,
     Query,
@@ -18,6 +19,7 @@ defmodule TempoDB.Reader do
     Snapshot
   }
 
+  alias TempoDB.Storage.Vortex, as: Adapter
   alias TempoDB.Telemetry
 
   @doc "Runs a query to its end. Returns `{:ok, result, stats}`."
@@ -258,26 +260,25 @@ defmodule TempoDB.Reader do
   def verify(server) do
     with {:ok, context} <- Client.context(server) do
       Snapshot.with_lease(context, :verify, fn snapshot ->
+        %{root: root, schemas: schemas, readers: readers} = snapshot
         empty = %{segments: 0, points: 0, rollup_files: 0}
 
-        Enum.reduce_while(snapshot.segments, {:ok, empty}, fn s, {:ok, sum} ->
-          schema = Map.fetch!(snapshot.schemas, {s.measurement_id, s.schema_version})
-          raw? = s.rollup_id == 0
+        # Queries go on beside it.
+        snapshot.segments
+        |> Stream.map(&{&1, Map.fetch!(schemas, {&1.measurement_id, &1.schema_version})})
+        |> Parallel.map(Adapter.parallel(readers + 1), fn {s, schema} ->
+          schema = if s.rollup_id == 0, do: schema, else: Rollup.schema(schema)
+          {s, Segment.check_fully(root, s, schema)}
+        end)
+        |> Enum.reduce_while({:ok, empty}, fn
+          {%{rollup_id: 0, rows: rows}, :ok}, {:ok, sum} ->
+            {:cont, {:ok, %{sum | segments: sum.segments + 1, points: sum.points + rows}}}
 
-          case Segment.check_fully(
-                 snapshot.root,
-                 s,
-                 if(raw?, do: schema, else: Rollup.schema(schema))
-               ) do
-            :ok when raw? ->
-              {:cont, {:ok, %{sum | segments: sum.segments + 1, points: sum.points + s.rows}}}
+          {_, :ok}, {:ok, sum} ->
+            {:cont, {:ok, %{sum | rollup_files: sum.rollup_files + 1}}}
 
-            :ok ->
-              {:cont, {:ok, %{sum | rollup_files: sum.rollup_files + 1}}}
-
-            error ->
-              {:halt, error}
-          end
+          {_, error}, _ ->
+            {:halt, error}
         end)
       end)
     end

@@ -244,6 +244,12 @@ values. The numbers, and why only the first was built, are in the [benchmarks](h
 Backups, and restored and salvaged databases, are complete before they get their name. No tool changes
 its source.
 
+### Tables are checked several at once
+
+Verifying, backing up, restoring and salvaging compare every table with its checksum and statistics, on as many tables at once
+as Vortex has threads. In an open database it is half as many or fewer, since queries need them too. Problems are reported in the
+order of the manifest. Opening a database reads the indexes of eight packs at once.
+
 ### Neighbours are merged
 
 Of the files of a day, those that follow each other in time are merged. Chosen by size alone, a file of the morning

@@ -4,8 +4,9 @@ defmodule TempoDB.Storage.Copy do
   # one that was salvaged. Everything is built beside the destination, read back and
   # compared, and only then gets its name. So whatever has that name is complete.
 
-  alias TempoDB.{Pack, Schema, Segment}
+  alias TempoDB.{Pack, Parallel, Schema, Segment}
   alias TempoDB.Storage.{Disk, Layout, Manifest, Recovery, WAL}
+  alias TempoDB.Storage.Vortex, as: Adapter
 
   @doc "Checks a destination: it must be missing or empty, and outside of the source."
   def destination(source, path) do
@@ -29,7 +30,8 @@ defmodule TempoDB.Storage.Copy do
 
   @doc """
   Copies. `log` is called with the new empty log, may append to it, and returns `{:ok, value}`.
-  With `backup: true` the result is a backup, which cannot be opened.
+  With `backup: true` the result is a backup, which cannot be opened. `readers` is by how many the threads of
+  Vortex are shared, 1 by default.
 
   Returns `{:ok, value, summary}`.
   """
@@ -46,7 +48,7 @@ defmodule TempoDB.Storage.Copy do
            {:ok, value} <- write_log(disk, staging, manifest, log),
            :ok <- commit(disk, staging, manifest),
            :ok <- marks(disk, staging, opts[:backup]),
-           :ok <- check(staging, manifest),
+           :ok <- check(staging, manifest, opts[:readers] || 1),
            :ok <- Disk.rename(disk, staging, destination),
            :ok <- Disk.sync_dir(disk, Path.dirname(destination)),
            do: {:ok, value, summary(destination, manifest)}
@@ -131,12 +133,21 @@ defmodule TempoDB.Storage.Copy do
          do: Disk.publish(disk, tmp, Layout.version_file(root), Layout.version_text())
   end
 
-  defp check(root, wanted) do
+  defp check(root, wanted, readers) do
     with {:ok, found} <- Recovery.check(root) do
       if sorted(found) == sorted(wanted),
-        do: each(found.segments, &Segment.check_fully(root, &1, schema(found, &1))),
+        do: found |> check_tables(root, readers) |> each(&elem(&1, 1)),
         else: {:error, {:corrupt_root, %{file: "CURRENT", reason: :mismatch}}}
     end
+  end
+
+  @doc "Compares each table of a manifest with everything that is known about it, as a stream of `{table, result}`."
+  def check_tables(manifest, root, readers) do
+    manifest.segments
+    |> Stream.map(&{&1, schema(manifest, &1)})
+    |> Parallel.map(Adapter.parallel(readers), fn {segment, schema} ->
+      {segment, Segment.check_fully(root, segment, schema)}
+    end)
   end
 
   # Tables of packs come after files when a manifest is loaded.
