@@ -171,7 +171,8 @@ another one syncs are taken together: their frames are appended at once, and one
 Nothing waits for more writers to come, so a single one is as fast as without this. A group takes
 no more along once its frames have reached 1 MiB, so that small writes do not wait for many large ones.
 
-Each write keeps its own frame, and is stored whole or not at all. Within a group each is checked
+Each write keeps its own frame, and is stored whole or not at all. In memory, the rows of a group are added at once, or in
+a few parts if a write in it changed a schema. Within a group each is checked
 as if the ones before it were stored already. Nothing is visible and nobody gets an answer before the
 sync. If it fails, all writers whose frames were in the group get `:unknown_outcome`. Those that had
 been refused get `:unavailable`, because the reason may have been a write that does not exist now.

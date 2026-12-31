@@ -181,6 +181,84 @@ defmodule TempoDB.GroupTest do
     :ok = TempoDB.close(db)
   end
 
+  # The rows and first sequences of the inserts into a buffer while a function runs.
+  defp inserts(db, function) do
+    session = :trace.session_create(:inserts, self(), [])
+    :trace.process(session, db, true, [:call])
+    :trace.function(session, {TempoDB.Buffer, :insert, 5}, true, [:local])
+    result = function.()
+    :sys.get_state(db)
+    :trace.session_destroy(session)
+    {result, counts([])}
+  end
+
+  defp counts(done) do
+    receive do
+      {:trace, _, :call, {_, :insert, [_, _, count, first, _]}} -> counts([{count, first} | done])
+    after
+      0 -> Enum.reverse(done)
+    end
+  end
+
+  test "the rows of a group go into the buffer at once, up to a write that changes a schema",
+       %{tmp_dir: dir} do
+    {db, _, _} = open(dir)
+    write = fn m, fields, time -> fn -> TempoDB.write(db, m, fields, timestamp: time) end end
+    :ok = write.("a", %{x: 0}, 0).()
+
+    batch = fn ->
+      TempoDB.write_batch(db, for(t <- 5..6, m <- ["a", "b"], do: {m, %{x: t}, timestamp: t}))
+    end
+
+    {results, inserts} =
+      inserts(db, fn ->
+        together(db, [
+          write.("a", %{x: 1}, 1),
+          # A new measurement has no other version, and goes along with those behind it.
+          write.("b", %{x: 2}, 2),
+          write.("a", %{x: "text"}, 2),
+          write.("a", %{x: 3, y: "new"}, 3),
+          write.("a", %{x: 4}, 4),
+          write.("b", %{x: 4}, 4),
+          batch,
+          write.("b", %{x: 7, z: 1.5}, 7),
+          write.("a", %{x: 8, y: "é"}, 8)
+        ])
+      end)
+
+    assert [:ok, :ok, {:error, {:schema_conflict, _}} | rest] = results
+    assert Enum.all?(rest, &(&1 == :ok))
+    assert inserts == [{1, 2}, {8, 3}, {2, 11}]
+
+    check = fn db ->
+      {:ok, a} = TempoDB.query(db, "a")
+      {:ok, b} = TempoDB.query(db, "b")
+
+      assert Enum.map(a, &{DateTime.to_unix(&1.timestamp, :microsecond), &1.fields["y"]}) ==
+               [{0, nil}, {1, nil}, {3, "new"}, {4, nil}, {5, nil}, {6, nil}, {8, "é"}]
+
+      assert Enum.map(a, & &1.fields["x"]) == [0, 1, 3, 4, 5, 6, 8]
+      assert Enum.map(b, & &1.fields["x"]) == [2, 4, 5, 6, 7]
+      assert Enum.map(b, & &1.fields["z"]) == [nil, nil, nil, nil, 1.5]
+      {:ok, info} = TempoDB.info(db)
+      assert info.last_sequence == 12
+      assert info.buffered_points == 12
+      info.buffered_bytes
+    end
+
+    bytes = check.(db)
+    # Each point counts with the columns that it has.
+    assert bytes == 12 * 240 + 24 * 15 + 5
+    kill(db)
+    {:ok, db} = TempoDB.open(dir, lock_timeout: 5_000)
+    # From the log, every write is a frame of its own.
+    check.(db)
+    assert {:ok, %{recovery: %{replayed_batches: 9}}} = TempoDB.info(db)
+    assert :ok = TempoDB.flush(db)
+    assert {:ok, _} = TempoDB.verify(db)
+    :ok = TempoDB.close(db)
+  end
+
   test "a group stays within the memory that writes may use", %{tmp_dir: dir} do
     {db, _, _} = open(dir, max_buffer_rows: 3, flush_rows: 3, max_batch_points: 3)
     results = together(db, for(n <- 1..5, do: put(db, n)))

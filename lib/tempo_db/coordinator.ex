@@ -604,7 +604,7 @@ defmodule TempoDB.Coordinator do
 
     case result do
       {:ok, wal} ->
-        active = group.rows |> Enum.reverse() |> Enum.reduce(state.active, &insert/2)
+        active = group.rows |> runs() |> Enum.reduce(state.active, &insert/2)
 
         schema_changed? =
           group.state.schemas != state.schemas or group.state.floors != state.floors
@@ -627,6 +627,41 @@ defmodule TempoDB.Coordinator do
         reply_all(taken ++ refused)
         state
     end
+  end
+
+  # The rows of a group, in one piece where it is possible, as every insert has a cost of its own. They were collected from
+  # the last write to the first, and their sequences follow each other.
+  defp runs([last | before]) do
+    {run, runs} =
+      Enum.reduce(before, {[last], []}, fn {_, _, _, schemas, _} = write, {run, runs} ->
+        {_, _, _, next, _} = hd(run)
+
+        if same_versions?(schemas, next),
+          do: {[put_elem(write, 3, Map.merge(next, schemas)) | run], runs},
+          else: {[write], [join_rows(run) | runs]}
+      end)
+
+    [join_rows(run) | runs]
+  end
+
+  # Rows of different versions have different numbers of columns, and an insert knows only one version.
+  defp same_versions?(some, others) do
+    Enum.all?(some, fn {id, %{version: version}} ->
+      case others do
+        %{^id => %{version: other}} -> other == version
+        _ -> true
+      end
+    end)
+  end
+
+  # The first write has the schemas of the whole run.
+  defp join_rows([write]), do: write
+
+  defp join_rows([{_, _, first_seq, schemas, _} | _] = run) do
+    rows = run |> Enum.map(&elem(&1, 0)) |> IO.iodata_to_binary()
+    count = run |> Enum.map(&elem(&1, 1)) |> Enum.sum()
+    bytes = run |> Enum.map(&elem(&1, 4)) |> Enum.sum()
+    {rows, count, first_seq, schemas, bytes}
   end
 
   # The payload is ours. Should the buffer still refuse it, then this ends the instance, whose log has the points.
