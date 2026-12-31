@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
-**Databases with many files are many times faster**, for reads and writes. Functions and the storage format are the same.
+**Databases with many files are many times faster**, for reads and writes. Functions and the storage format are the same, so
+nothing has to change in applications. As before any update, make a `TempoDB.backup/2`.
+
 Times are medians of three runs each beside 0.2.0, on a busy computer, with 3,000 tables on disk.
 
 ### Changed

@@ -162,7 +162,7 @@ Peaks of memory were about the same, as were writes, reads during writes and ope
 
 Memory, sizes of files, single points, queries that return points, exports and opening after a crash were about the same.
 
-**Vortex 0.1.10 beside 0.1.9**, on 2026-12-31, in turns, with TempoDB after 0.2.0. Averages of three runs each, and of six with
+**Vortex 0.1.10 beside 0.1.9**, on 2026-12-31, in turns, with TempoDB 0.2.1. Averages of three runs each, and of six with
 60 queries each for the row with 30 days:
 
 | | 0.1.9 | 0.1.10 |

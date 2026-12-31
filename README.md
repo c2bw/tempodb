@@ -15,7 +15,7 @@ This is an early version. What it promises, where it was tested and where its li
 ```elixir
 def deps do
   [
-    {:tempo_db, "~> 0.2.0"}
+    {:tempo_db, "~> 0.2.1"}
   ]
 end
 ```
