@@ -638,6 +638,53 @@ defmodule TempoDB.BufferTest do
     end
   end
 
+  test "late points between reads leave the rows as a new sort would have them" do
+    :rand.seed(:exsss, {1, 2, 3})
+    schema = %{9 => @bare}
+    ask = query(%{id: 9, from: 0, to: 15 * @minute, count: 100_000})
+
+    for {spread, most} <- [{15 * @minute, 300}, {20, 40}, {15 * @minute, 3}] do
+      Enum.reduce(1..60, {Buffer.new(), []}, fn round, {buffer, rows} ->
+        # Points in order at first, and many of one time where the spread is small.
+        times = for _ <- 1..:rand.uniform(most), do: :rand.uniform(spread) - 1
+        times = if round < 5, do: Enum.sort(times), else: times
+        seqs = Enum.zip(times, (buffer.last_seq + 1)..(buffer.last_seq + length(times)))
+        buffer = insert!(buffer, for({t, seq} <- seqs, do: {9, t, {}, {seq}}), schema)
+        rows = seqs ++ rows
+
+        # Some inserts follow each other without a reader.
+        if :rand.uniform(3) > 1 do
+          {found, :done} = Buffer.read(buffer.table, ask, {0, 0})
+          assert found == for({_, seq} = key <- Enum.sort(rows), do: {key, {}, {seq}})
+          seen = div(buffer.last_seq, 2)
+          {found, :done} = Buffer.read(buffer.table, %{ask | last_seq: seen}, {0, 0})
+
+          assert Enum.map(found, &elem(&1, 0)) ==
+                   Enum.sort(for {_, s} = k <- rows, s <= seen, do: k)
+        end
+
+        {buffer, rows}
+      end)
+    end
+  end
+
+  test "one bucket never holds two orders of its rows" do
+    rows = fn range -> for t <- range, do: {9, t, {}, {t}} end
+    buffer = insert!(Buffer.new(), rows.(10_000..1//-1), schemas(0))
+    ask = query(%{id: 9, from: 0, to: @minute})
+    empty = Native.buffer_memory(buffer.table)
+    Buffer.read(buffer.table, ask, {0, 0})
+    order = Native.buffer_memory(buffer.table) - empty
+    assert order in 40_000..40_100
+
+    # The rows have room for this one. The old order stays until a reader makes the next one of it.
+    buffer = insert!(buffer, rows.(1..1), schemas(0))
+    assert Native.buffer_memory(buffer.table) - empty == order
+    Buffer.read(buffer.table, ask, {0, 0})
+    assert Native.buffer_memory(buffer.table) - empty == order + 4
+    assert buffer.bytes + buffer.overhead > Native.buffer_memory(buffer.table)
+  end
+
   test "one wanted row among many is found in several calls" do
     rows = for t <- 1..120_000, do: {1, t, {if(t == 60_000, do: "x", else: "y")}, {1.0}}
     buffer = insert!(Buffer.new(), rows, schemas(0))

@@ -68,7 +68,8 @@ Strings are in one block for each bucket.
 - **Rows are only added**, with rising sequences. As now, the highest sequence of a snapshot makes a view that does not
   change, and the coordinator publishes that number only after the rows are in.
 - **Late points** go to the end of their bucket. It keeps the places of its rows by time, made by the first reader that
-  needs them and dropped when more rows come. Rows of one time stay in the order of their sequences.
+  needs them. When more rows come, the next reader makes the new order from the old one, where most rows are in
+  place already. Rows of one time stay in the order of their sequences.
 - **New columns.** A column that comes later begins at some row of a bucket, and rows before that have nil.
 
 ### Writing

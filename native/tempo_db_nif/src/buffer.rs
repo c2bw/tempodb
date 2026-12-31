@@ -79,7 +79,7 @@ fn write<T>(lock: &RwLock<T>, wait: bool) -> Done<RwLockWriteGuard<'_, T>> {
 
 /// What a bucket and each of its columns take, apart from the rows. Few rows in many buckets need more for this than
 /// for themselves.
-const BUCKET_BYTES: usize = 250;
+const BUCKET_BYTES: usize = 282;
 const TAG_BYTES: usize = 50;
 const FIELD_BYTES: usize = 160;
 /// What a tag value takes in the dictionary, apart from its text.
@@ -202,6 +202,8 @@ struct Bucket {
     late: bool,
     /// Then this has the places of the rows by time, once a reader needed them.
     order: OnceLock<Vec<u32>>,
+    /// Those of the first rows, from before the last inserts. The next order is made of them, so there is only one.
+    before: Mutex<Vec<u32>>,
 }
 
 /// The rows of a bucket by time and sequence.
@@ -251,8 +253,16 @@ impl Bucket {
     }
 
     fn places(&self) -> Vec<u32> {
-        let mut places: Vec<u32> = (0..self.times.len() as u32).collect();
-        // Stable, so rows of one time stay in the order of their sequences.
+        // A panic while sorting would have left it empty, which is right too.
+        let mut before = self
+            .before
+            .lock()
+            .unwrap_or_else(|broken| broken.into_inner());
+        let mut places = std::mem::take(&mut *before);
+        let rows = places.len()..self.times.len();
+        places.reserve_exact(rows.len());
+        places.extend(rows.map(|at| at as u32));
+        // Stable, so rows of one time stay in the order of their sequences. It is quick where most are in order already.
         places.sort_by_key(|&at| self.times[at as usize]);
         places
     }
@@ -294,6 +304,10 @@ impl Bucket {
                 .order
                 .get()
                 .map_or(0, |order| allocated(order.capacity() * 4))
+            + self
+                .before
+                .lock()
+                .map_or(0, |before| allocated(before.capacity() * 4))
             + tags.chain(fields).sum::<usize>()
     }
 }
@@ -514,7 +528,9 @@ fn append(
 ) -> Done<usize> {
     let shape = run.shape.clone();
     let bytes = bucket.widen(&shape)?;
-    bucket.order = OnceLock::new();
+    if let Some(order) = bucket.order.take() {
+        *bucket.before.get_mut().map_err(|_| Fail::Broken)? = order;
+    }
 
     for _ in 0..run.rows {
         let (_, time) = run.bytes.head().ok_or(Fail::Broken)?;
