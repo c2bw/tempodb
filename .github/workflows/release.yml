@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: scripts/build_library.sh ${{ matrix.target }} archives
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: library-${{ matrix.target }}
           path: archives
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: erlef/setup-beam@v1
         with: {elixir-version: "1.20", otp-version: "29"}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: library-*
           path: archives
@@ -66,11 +66,11 @@ jobs:
       - run: mix local.hex --force && mix deps.get --check-locked
       - run: elixir scripts/checksums.exs archives
       - run: mkdir package && mix hex.build --output package/tempo_db.tar && cp checksum-*.exs package
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: archives
           path: archives
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: package
           path: package
@@ -86,9 +86,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: {name: archives, path: archives}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: {name: package, path: package}
       - run: scripts/consumer_in_docker.sh ${{ matrix.image }} package/tempo_db.tar archives
 
@@ -99,7 +99,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: {name: archives, path: archives}
       # Fails if the release exists: what people may have downloaded must never change.
       - run: |
@@ -119,6 +119,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: {name: package, path: package}
       - run: scripts/consumer_in_docker.sh ${{ matrix.image }} package/tempo_db.tar
