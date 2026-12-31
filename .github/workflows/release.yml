@@ -19,7 +19,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - if: github.ref_type == 'tag'
         name: The tag is the version, and the changelog has it
         run: |
@@ -43,7 +43,7 @@ jobs:
           - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: scripts/build_library.sh ${{ matrix.target }} archives
       - uses: actions/upload-artifact@v4
         with:
@@ -55,7 +55,7 @@ jobs:
     needs: library
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: erlef/setup-beam@v1
         with: {elixir-version: "1.20", otp-version: "29"}
       - uses: actions/download-artifact@v4
@@ -85,7 +85,7 @@ jobs:
         image: ["elixir:1.17-otp-27-slim", "elixir:1.20-otp-29-alpine"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with: {name: archives, path: archives}
       - uses: actions/download-artifact@v4
@@ -118,7 +118,7 @@ jobs:
         image: ["elixir:1.17-otp-27-slim", "elixir:1.20-otp-29-alpine"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with: {name: package, path: package}
       - run: scripts/consumer_in_docker.sh ${{ matrix.image }} package/tempo_db.tar
