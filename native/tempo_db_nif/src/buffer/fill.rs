@@ -66,6 +66,7 @@ fn buffer_fill<'a>(
 
     let fill = || {
         let rows = times.len();
+        let _writer = buffer.writer.lock().map_err(|_| Fail::Broken)?;
         let mut table = write(&buffer.table, true)?;
         let table = table.as_mut().ok_or(Fail::Refused)?;
         let tags = tags

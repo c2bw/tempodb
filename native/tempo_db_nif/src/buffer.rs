@@ -2,8 +2,9 @@
 //!
 //! Rows are only added, with rising sequences, so the highest sequence of some moment is a view that does not change.
 //!
-//! There are three locks. `writer` is held for a whole insert. The lock of the table is held to look something up, and
-//! never while its holder waits for a bucket. A reader may take it while it holds a bucket. So nobody waits in a circle.
+//! There are three locks. `writer` is held for a whole insert, and only its holder adds to the table. The lock of the table
+//! is held to look something up, shared while an insert checks its payload, and never while its holder waits for a bucket.
+//! A reader may take it while it holds a bucket. So nobody waits in a circle.
 
 mod columns;
 mod fill;
@@ -341,8 +342,12 @@ impl Dictionary {
         if let Some(&number) = self.numbers.get(name) {
             return number;
         }
+        self.add(name.into())
+    }
+
+    /// Adds a name that it does not have.
+    fn add(&mut self, name: Arc<[u8]>) -> u32 {
         let number = self.names.len() as u32;
-        let name: Arc<[u8]> = name.into();
         self.names.push(name.clone());
         self.numbers.insert(name, number);
         number
@@ -454,20 +459,26 @@ struct Run<'b> {
 struct Checked<'b> {
     runs: Vec<Run<'b>>,
     tags: Vec<u32>,
+    /// Tag values that the dictionary does not have yet, in the order of the numbers that they will get.
+    names: Vec<Arc<[u8]>>,
     text: usize,
     columns: usize,
 }
 
+/// Changes nothing. `shapes` has the schemas that came with the payload.
 fn check<'b>(
-    dictionary: &mut Dictionary,
+    table: &Table,
     payload: &'b [u8],
     count: usize,
     shapes: &HashMap<u32, Arc<Shape>>,
 ) -> Done<Checked<'b>> {
+    let known = &table.dictionary;
+    let mut new: HashMap<&'b [u8], u32> = HashMap::new();
     let mut bytes = Bytes(payload);
     let mut found = Checked {
         runs: Vec::new(),
         tags: Vec::new(),
+        names: Vec::new(),
         text: 0,
         columns: 0,
     };
@@ -477,6 +488,7 @@ fn check<'b>(
         let (id, time) = bytes.head().ok_or(Fail::Malformed(atoms::row()))?;
         let shape = shapes
             .get(&id)
+            .or_else(|| table.shapes.get(&id))
             .ok_or(Fail::Malformed(atoms::measurement()))?;
         let key = (id, time.div_euclid(BUCKET));
 
@@ -498,7 +510,13 @@ fn check<'b>(
                         .and_then(|size| bytes.text(size))
                         .ok_or(Fail::Malformed(atoms::string()))?;
                     found.text += name.len();
-                    dictionary.number(name)
+                    match known.numbers.get(name) {
+                        Some(&number) => number,
+                        None => *new.entry(name).or_insert_with(|| {
+                            found.names.push(name.into());
+                            (known.names.len() + found.names.len() - 1) as u32
+                        }),
+                    }
                 }
             };
             found.tags.push(number);
@@ -587,14 +605,20 @@ impl Buffer {
             return Err(Fail::Refused);
         }
 
-        // All is checked before anything is added.
-        let (mut found, buckets, places, names) = {
+        // All is checked before anything is added, and readers go on meanwhile. Until the lock is taken again the table can
+        // only be deleted.
+        let shapes: HashMap<u32, Arc<Shape>> = shapes
+            .into_iter()
+            .map(|(id, shape)| (id, Arc::new(shape)))
+            .collect();
+        let mut found = self.with_table(wait, |table| check(table, payload, count, &shapes))??;
+        let (buckets, places, names) = {
             let mut table = write(&self.table, wait)?;
             let table = table.as_mut().ok_or(Fail::Refused)?;
-            for (id, shape) in shapes {
-                table.shapes.insert(id, Arc::new(shape));
+            table.shapes.extend(shapes);
+            for name in found.names.drain(..) {
+                table.dictionary.add(name);
             }
-            let found = check(&mut table.dictionary, payload, count, &table.shapes)?;
             let mut buckets: Vec<Shared> = Vec::new();
             let mut known: HashMap<Key, usize> = HashMap::new();
             let places: Vec<usize> = found
@@ -607,7 +631,7 @@ impl Buffer {
                     })
                 })
                 .collect();
-            (found, buckets, places, table.dictionary.names.len())
+            (buckets, places, table.dictionary.names.len())
         };
 
         let mut tags = found.tags.iter();

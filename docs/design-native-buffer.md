@@ -123,9 +123,10 @@ up to 18 MB before.
 
 ### Locks and schedulers
 
-The table has a lock for its buckets and dictionary, held for a lookup only. Each bucket has one, which a sum holds for
-that bucket. So a write can wait for one pass over one bucket. With eight constant readers the longest wait of the
-prototype was 8 ms, and 51 ms with ETS.
+The table has a lock for its buckets and dictionary, held for a lookup only. A write also holds it while it checks its
+payload, but shared, so that readers go on. Only then it adds new tag values and buckets, for which readers wait. Each
+bucket has a lock too, which a sum holds for that bucket. So a write can wait for one pass over one bucket. With eight
+constant readers the longest wait of the prototype was 8 ms, and 51 ms with ETS.
 
 - Large calls run on dirty CPU schedulers. Small ones run on normal schedulers, which must never wait for a lock:
   they only try to take it, and go to a dirty one if they cannot.

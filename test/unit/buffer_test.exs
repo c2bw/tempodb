@@ -769,6 +769,34 @@ defmodule TempoDB.BufferTest do
     end
   end
 
+  test "a payload that is refused leaves nothing of itself" do
+    good = [{1, 1, {"x"}, {1.5}}, {1, 2, {"y"}, {2.5}}]
+    buffer = insert!(Buffer.new(), good, schemas(0))
+    memory = Native.buffer_memory(buffer.table)
+    everything = query(%{id: 1, from: 0, to: @last})
+    rows = Buffer.read(buffer.table, everything, {0, 0})
+
+    # New tag values, a new bucket and new columns, before a row that is cut. For both kinds of calls.
+    for count <- [2, 500] do
+      new = for n <- 1..count, do: {1, n * 10 * @minute, {"new #{n}"}, {1.5, 1, "s", true}}
+      bytes = payload(new)
+      cut = binary_part(bytes, 0, byte_size(bytes) - 1)
+      assert {:error, :value} = Buffer.insert(buffer, cut, count, 3, schemas(1))
+      assert {:error, :trailing_bytes} = Buffer.insert(buffer, bytes, count - 1, 3, schemas(1))
+      assert Native.buffer_memory(buffer.table) == memory
+      assert Buffer.read(buffer.table, everything, {0, 0}) == rows
+      assert Buffer.span(buffer.table, 1, 0, @last) == {1, 2}
+      assert Buffer.size(buffer.table) == 2
+    end
+
+    # The schemas of then are not known, and the numbers of its tag values are free.
+    more = [{1, 3, {"z"}, {3.5}}, {1, 4, {"x"}, {4.5}}, {1, 5, {"z"}, {5.5}}]
+    assert {:ok, buffer} = Buffer.insert(buffer, payload(more), 3, 3, %{})
+    {rows, :done} = Buffer.read(buffer.table, everything, {0, 0})
+    assert Enum.map(rows, &elem(&1, 1)) == [{"x"}, {"y"}, {"z"}, {"x"}, {"z"}]
+    assert Enum.map(rows, &elem(&1, 2)) == [{1.5}, {2.5}, {3.5}, {4.5}, {5.5}]
+  end
+
   test "sequences only rise" do
     row = payload([{9, 1, {}, {1}}])
     {:ok, buffer} = Buffer.insert(Buffer.new(), row, 1, 5, schemas(0))
@@ -922,6 +950,53 @@ defmodule TempoDB.BufferTest do
       Buffer.delete(buffer)
       assert_raise ArgumentError, fn -> Enum.to_list(view) end
     end
+  end
+
+  test "a buffer can be deleted while others write and read" do
+    for round <- 1..60 do
+      buffer = Buffer.new()
+
+      # New tag values and late points each time, in short calls and long ones.
+      writer =
+        Task.async(fn ->
+          Enum.reduce_while(Stream.iterate(1, &(&1 + 1)), buffer, fn n, buffer ->
+            count = if rem(n, 2) == 0, do: 20, else: 2_000
+            row = &{1, :rand.uniform(20 * @minute), {"#{n} #{rem(&1, 50)}"}, {n / 1}}
+
+            case ended(fn -> insert!(buffer, Enum.map(1..count, row), schemas(0)) end) do
+              :ended -> {:halt, :ended}
+              buffer -> {:cont, buffer}
+            end
+          end)
+        end)
+
+      readers =
+        for count <- [5, 1_000] do
+          Task.async(fn ->
+            ask = query(%{id: 1, order: :desc, from: 0, to: @last, count: count})
+
+            Stream.repeatedly(fn ->
+              ended(fn ->
+                {rows, _} = Buffer.read(buffer.table, ask, Buffer.start(ask))
+                # Each tag value is that of its row.
+                for {_, {tag}, {f}} <- rows, do: true = String.starts_with?(tag, "#{trunc(f)} ")
+              end)
+            end)
+            |> Enum.find(&(&1 == :ended))
+          end)
+        end
+
+      Process.sleep(rem(round, 12))
+      Buffer.delete(buffer)
+      assert Task.await_many([writer | readers]) == [:ended, :ended, :ended]
+      assert_raise ArgumentError, fn -> Native.buffer_memory(buffer.table) end
+    end
+  end
+
+  defp ended(fun) do
+    fun.()
+  rescue
+    ArgumentError -> :ended
   end
 
   test "readers see whole batches while a writer adds late points" do
