@@ -236,7 +236,6 @@ defmodule TempoDB do
   defp prepare_columns(measurement, %{timestamps: timestamps, fields: fields} = cols, context)
        when is_list(timestamps) and is_map(fields) and not is_struct(fields) do
     tags = Map.get(cols, :tags, %{})
-    options = context.options
 
     cond do
       not is_map(tags) or is_struct(tags) ->
@@ -251,7 +250,8 @@ defmodule TempoDB do
             fitted
 
           :fallback ->
-            columns_to_entries(measurement, timestamps, tags, fields, options)
+            with {:ok, entries} <- columns_to_entries(measurement, timestamps, tags, fields),
+                 do: prepare_batch(entries, context)
         end
     end
   end
@@ -260,6 +260,10 @@ defmodule TempoDB do
     {:error,
      {:invalid_point, %{part: :batch, reason: "must be a map with :timestamps and :fields"}}}
   end
+
+  defp fit_columns_fast(name, timestamps, tags_map, fields_map, context)
+       when is_atom(name) and name not in [nil, true, false],
+       do: fit_columns_fast(Atom.to_string(name), timestamps, tags_map, fields_map, context)
 
   defp fit_columns_fast(measurement, timestamps, tags_map, fields_map, %{
          epoch: epoch_table,
@@ -299,10 +303,11 @@ defmodule TempoDB do
 
   defp fit_columns_fast(_, _, _, _, _), do: :fallback
 
+  # As many columns as the schema has, and each of those, are no others, and none twice.
   defp fetch_column_lists(names, map) do
     Enum.reduce_while(names, {:ok, []}, fn name, {:ok, acc} ->
-      case map do
-        %{^name => list} when is_list(list) -> {:cont, {:ok, [list | acc]}}
+      case Fit.value(map, name) do
+        {:ok, list} when is_list(list) -> {:cont, {:ok, [list | acc]}}
         _ -> {:halt, :fallback}
       end
     end)
@@ -314,8 +319,8 @@ defmodule TempoDB do
 
   defp fetch_field_column_lists(fields, map) do
     Enum.reduce_while(fields, {:ok, []}, fn {name, type}, {:ok, acc} ->
-      case map do
-        %{^name => list} when is_list(list) -> {:cont, {:ok, [{type, list} | acc]}}
+      case Fit.value(map, name) do
+        {:ok, list} when is_list(list) -> {:cont, {:ok, [{type, list} | acc]}}
         _ -> {:halt, :fallback}
       end
     end)
@@ -585,7 +590,7 @@ defmodule TempoDB do
 
   defp take_col_fields(_, _, _, _, _), do: :fallback
 
-  defp columns_to_entries(measurement, timestamps, tags_map, fields_map, options) do
+  defp columns_to_entries(measurement, timestamps, tags_map, fields_map) do
     n = length(timestamps)
     tag_pairs = Enum.to_list(tags_map)
     field_pairs = Enum.to_list(fields_map)
@@ -598,8 +603,7 @@ defmodule TempoDB do
       {:error,
        {:invalid_point, %{part: :batch, reason: "all columns must be lists of equal length"}}}
     else
-      entries = build_entries_from_columns(measurement, timestamps, tag_pairs, field_pairs, [])
-      prepare(entries, options, nil)
+      {:ok, build_entries_from_columns(measurement, timestamps, tag_pairs, field_pairs, [])}
     end
   end
 

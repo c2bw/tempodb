@@ -186,8 +186,8 @@ defmodule TempoDB.Fit do
 
   defp resolve_schema(_, _, _, _), do: :fallback
 
-  # The value of a column in a map. Its name can also be an atom there.
-  defp value(map, name) do
+  @doc "The value of a column in a map. Its name can also be an atom there."
+  def value(map, name) do
     case map do
       %{^name => value} -> {:ok, value}
       _ when name in ["nil", "true", "false"] -> :error

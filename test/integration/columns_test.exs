@@ -209,6 +209,83 @@ defmodule TempoDB.ColumnsTest do
     :ok = TempoDB.close(db)
   end
 
+  # What the coordinator is asked while a function runs.
+  defp requests(db, function) do
+    session = :trace.session_create(:requests, self(), [])
+    :trace.process(session, db, true, [:receive])
+    result = function.()
+    :sys.get_state(db)
+    :trace.session_destroy(session)
+    {result, received([])}
+  end
+
+  defp received(kinds) do
+    receive do
+      {:trace, _, :receive, {:"$gen_call", _, {:request, _, request}}} ->
+        received([elem(request, 0) | kinds])
+
+      {:trace, _, :receive, _} ->
+        received(kinds)
+    after
+      0 -> Enum.reverse(kinds)
+    end
+  end
+
+  test "names of written columns can be atoms, and values can be absent", %{tmp_dir: dir} do
+    db = open(dir)
+
+    write = fn name, n, tags, fields ->
+      columns = %{timestamps: [@start + n, @start + n + 1], tags: tags, fields: fields}
+      requests(db, fn -> TempoDB.write_columns(db, name, columns) end)
+    end
+
+    whole = %{"usage" => [1.0, nil], "cores" => [1, 2]}
+    assert {:ok, [:write]} = write.(:cpu, 0, %{host: ["a", "b"]}, whole)
+
+    # The process that writes encodes all of these.
+    for {name, tags, fields, n} <- [
+          {:cpu, %{host: ["a", "b"]}, %{usage: [1.0, nil], cores: [1, 2]}, 2},
+          {"cpu", %{:host => ["a", "b"]}, %{"usage" => [1.0, nil], :cores => [1, 2]}, 4},
+          {:cpu, %{"host" => ["a", "b"]}, whole, 6},
+          {"cpu", %{host: ["a", nil]}, whole, 8},
+          {"cpu", %{}, %{cores: [1, 2]}, 10}
+        ] do
+      assert {:ok, [:write_fitted]} = write.(name, n, tags, fields)
+    end
+
+    twice = "has the name twice, as atom and string"
+
+    for {tags, fields, part, name} <- [
+          {%{host: ["a", "b"]}, %{:usage => [1.0, 1.0], "usage" => [2.0, 2.0]}, :fields, "usage"},
+          {%{:host => ["a", "b"], "host" => ["a", "b"]}, whole, :tags, "host"}
+        ] do
+      assert {{:error, {:invalid_point, %{index: 0, part: ^part, name: ^name, reason: ^twice}}},
+              []} =
+               write.("cpu", 20, tags, fields)
+    end
+
+    for name <- [nil, true, 1],
+        do:
+          assert(
+            {{:error, {:invalid_point, %{part: :measurement}}}, []} = write.(name, 20, %{}, whole)
+          )
+
+    assert {:ok, columns} = TempoDB.columns(db, "cpu")
+    assert columns.timestamps == Enum.to_list(@start..(@start + 11))
+
+    assert columns.tags == %{
+             "host" =>
+               List.duplicate(["a", "b"], 4) |> Enum.concat() |> Kernel.++(["a", nil, nil, nil])
+           }
+
+    assert columns.fields["cores"] == List.duplicate([1, 2], 6) |> Enum.concat()
+
+    assert columns.fields["usage"] ==
+             List.duplicate([1.0, nil], 6) |> Enum.concat() |> List.replace_at(10, nil)
+
+    :ok = TempoDB.close(db)
+  end
+
   test "the limit of bytes is the same in memory and in files, to the last one", %{tmp_dir: dir} do
     entries =
       for n <- 1..1_500 do
