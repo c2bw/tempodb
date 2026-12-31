@@ -236,9 +236,10 @@ fn rise(
     Ok(())
 }
 
-/// Hashes a few numbers, for which the hasher of the standard library takes longer than all else here.
+/// Hashes a few numbers, for which the hasher of the standard library takes longer than all else here. It is not for text,
+/// as a user could choose some that all have the same hash.
 #[derive(Default)]
-struct Quick(u64);
+pub(super) struct Quick(u64);
 
 impl Hasher for Quick {
     fn write(&mut self, bytes: &[u8]) {
@@ -263,7 +264,7 @@ impl Hasher for Quick {
     }
 }
 
-type Quickly<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
+pub(super) type Quickly<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
 
 /// Totals by window and group.
 struct Sums {

@@ -1,11 +1,11 @@
 //! Rows as packed columns, as `Vortex.Array.from_buffer/3` takes them, for the files of a flush.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use rustler::{Atom, Encoder, Env, Error, NifResult, ResourceArc, Term};
 
+use super::sums::Quickly;
 use super::{BUCKET, Bucket, Buffer, Done, Fail, Field, NONE, Values, answer, binary, read};
 use crate::atoms;
 use crate::fit::{Type, kind_of};
@@ -129,7 +129,7 @@ fn start(ends: &[usize], at: usize) -> usize {
 
 /// The tag values of the rows by number, with their text.
 #[derive(Default)]
-struct Names(HashMap<u32, Arc<[u8]>>);
+struct Names(Quickly<u32, Arc<[u8]>>);
 
 impl Names {
     fn get(&mut self, buffer: &Buffer, number: u32) -> Done<&[u8]> {
