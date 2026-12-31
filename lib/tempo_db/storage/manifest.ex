@@ -3,12 +3,14 @@ defmodule TempoDB.Storage.Manifest do
   # The complete committed state: schemas, live segments, and the checkpoint. CURRENT names the
   # one manifest that counts. See docs/storage-format.md.
 
-  alias TempoDB.{Pack, Rollup, Schema, Segment}
+  alias TempoDB.{Pack, Parallel, Rollup, Schema, Segment}
   alias TempoDB.Storage.{Codec, Disk, Layout}
 
   @magic "TMPOMAN3"
   @current_magic "TMPOCUR1"
   @max_bytes 256 * 1024 * 1024
+  # Packs whose index is read at once.
+  @at_once 8
 
   @enforce_keys [:database_id, :generation]
   defstruct [
@@ -332,9 +334,11 @@ defmodule TempoDB.Storage.Manifest do
 
   @doc "Adds the tables of packs to a manifest from `decode/1`. Returns the same as `load_whole/1`."
   def attach(root, name, manifest) do
+    id = manifest.database_id
+
     {whole, damaged} =
       manifest.packs
-      |> Enum.map(&{&1, Pack.load(Layout.pack(root, &1), manifest.database_id, &1)})
+      |> Parallel.map(@at_once, &{&1, Pack.load(Layout.pack(root, &1), id, &1)})
       |> Enum.split_with(&match?({_, {:ok, _}}, &1))
 
     tables = Enum.flat_map(whole, fn {_, {:ok, tables}} -> tables end)
