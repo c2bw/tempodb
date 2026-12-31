@@ -110,6 +110,66 @@ defmodule TempoDB.SmallReadTest do
     :ok = TempoDB.close(db)
   end
 
+  test "limits around what is read at first, in both orders", %{tmp_dir: dir} do
+    db = open(dir)
+
+    # Two hosts are only at one end, so what is read at first has none of them. With them there are 9 values.
+    ends = for i <- 0..4, do: {"m", @start + 7_400 * @second, %{host: "end"}, %{n: -i}}
+    points = write(db, points(0..21_999) ++ ends)
+    :ok = TempoDB.flush(db)
+
+    check = fn points, ranges, limits ->
+      for range <- ranges, {tags, limits} <- limits, order <- [:asc, :desc] do
+        options = [range: range, order: order] ++ if(tags, do: [tags: tags], else: [])
+        # Slow, so once for all limits.
+        all = Reference.query(points, "m", options)
+
+        for limit <- limits do
+          options = [limit: limit] ++ options
+          expected = Enum.take(all, limit)
+          assert TempoDB.query(db, "m", options) == {:ok, expected}, inspect(options)
+
+          {:ok, columns} = TempoDB.columns(db, "m", options)
+          assert columns.fields["n"] == Enum.map(expected, & &1.fields["n"]), inspect(options)
+          assert columns.tags["host"] == Enum.map(expected, & &1.tags["host"]), inspect(options)
+
+          streamed =
+            %{struct!(TempoDB.Query.new("m"), options) | tags: tags}
+            |> TempoDB.stream(db)
+            |> Enum.to_list()
+
+          assert streamed == expected, inspect(options)
+        end
+      end
+    end
+
+    # The whole file, and one that is cut within equal times, at a row that the index of times knows.
+    whole = {@start, @start + @day}
+    cut = {@start + 683 * @second, @start + 7_167 * @second}
+    all = {nil, [1, 2_047, 2_048, 2_049, 14_335, 14_336, 14_337, 16_384, 16_385]}
+
+    # With 9 values, these are 2,048, then 16,384 without and with the 2,048 rows of a cut, and all there are.
+    some = {%{host: "h3"}, [1, 151, 152, 1_061, 1_062, 1_213, 1_214, 3_142, 3_143, 5_000]}
+    rare = for host <- ["rare", "end", "nobody"], do: {%{host: host}, [1, 4, 6]}
+    check.(points, [whole, cut], [all, some | rare])
+
+    # Late points of the same times in a second file, and then in memory too.
+    late = fn n ->
+      for i <- n..21_999//11, do: {"m", @start + div(i, 3) * @second, %{host: "h3"}, %{n: -i}}
+    end
+
+    points = points ++ write(db, late.(1))
+    :ok = TempoDB.flush(db)
+    points = points ++ write(db, late.(2))
+
+    check.(points, [whole, cut], [
+      {nil, [2_048, 16_384]},
+      {%{host: "h3"}, [1, 152, 1_213, 5_000]} | rare
+    ])
+
+    :ok = TempoDB.close(db)
+  end
+
   test "values that are too large to be read at once", %{tmp_dir: dir} do
     db = open(dir)
     text = String.duplicate("x", 20_000)
@@ -127,6 +187,9 @@ defmodule TempoDB.SmallReadTest do
           [],
           [order: :desc],
           [tags: %{host: "h1"}, order: :desc, limit: 2],
+          [limit: 700],
+          [tags: %{host: "h1"}, limit: 300],
+          [tags: %{host: "h1"}, order: :desc, limit: 300],
           [range: {@start + 7 * @second, @start + 900 * @second}, tags: %{host: "h0"}]
         ],
         do:

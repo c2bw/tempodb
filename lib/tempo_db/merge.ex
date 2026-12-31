@@ -46,7 +46,7 @@ defmodule TempoDB.Merge do
       slice: @batch_rows,
       most: @most_rows,
       columns?: false,
-      limited?: limit != nil
+      limit: limit
     }
 
     files =
@@ -92,7 +92,7 @@ defmodule TempoDB.Merge do
         slice: if(limit, do: @column_rows, else: @column_part),
         most: @column_part,
         columns?: true,
-        limited?: limit != nil
+        limit: limit
       },
       segment
     )
@@ -350,19 +350,15 @@ defmodule TempoDB.Merge do
     previous = {max(segment.min_ts, filter.from), 0}
 
     with {:ok, file} <- Snapshot.open(snapshot, segment) do
-      case small_part(read, segment, file) do
-        {:ok, part} ->
-          Snapshot.close(snapshot, file)
-          through(read, %{part: part, at: 0, segment: segment}, previous)
+      run = %{file: file, segment: segment}
+
+      case first_part(read, segment, file) do
+        {:ok, part, rest} ->
+          if rest == nil, do: Snapshot.close(snapshot, file)
+          through(read, Map.merge(run, %{part: part, at: 0, rest: rest}), previous)
 
         {:too_large, rows} ->
-          whole? = whole_segment?(filter, segment)
-
-          with {:ok, cursor} <-
-                 file
-                 |> Adapter.cursor(filter, read.view, read.batch, whole?, rows)
-                 |> Snapshot.opened(snapshot),
-               do: forwards(read, %{file: file, cursor: cursor, segment: segment}, previous)
+          scan(read, run, rows, previous)
 
         error ->
           error
@@ -403,30 +399,57 @@ defmodule TempoDB.Merge do
       previous = {-min(segment.max_ts, filter.to - 1), @lowest}
       # The last rows may be after the range.
       # As many as fit, when all are wanted.
-      size = if filter.to > segment.max_ts and read.limited?, do: read.batch, else: read.slice
+      least = if filter.to > segment.max_ts and read.limit, do: read.batch, else: read.slice
+      size = max(least, enough(read, segment, filter.to <= segment.max_ts) || 0)
       run = %{file: file, segment: segment, low: low, high: high, size: size, most: read.most}
       backwards(read, run, previous)
     end
     |> Snapshot.in_segment(read.snapshot, segment)
   end
 
-  defp small_part(%{filter: filter} = read, segment, file) do
-    case Snapshot.between(read.snapshot, segment, file, filter.from, filter.to) do
-      {:ok, {low, high}} when high - low <= read.part ->
-        whole? = whole_segment?(filter, segment) and low == 0 and high == segment.rows
+  # The first rows of a file, or all if they are few, and where the others are. A limit is often reached with these,
+  # while a scan would go on ahead of what is taken.
+  defp first_part(%{filter: filter} = read, segment, file) do
+    with {:ok, {low, high}} <-
+           Snapshot.between(read.snapshot, segment, file, filter.from, filter.to) do
+      few = enough(read, segment, filter.from > segment.min_ts)
 
+      count =
+        cond do
+          few != nil and few < high - low -> few
+          high - low <= read.part -> high - low
+          true -> nil
+        end
+
+      with true <- count != nil,
+           {:ok, part} <-
+             Adapter.part(file, filter, read.view, low, count, whole_segment?(filter, segment)) do
+        {:ok, part, if(low + count < high, do: {low + count, high})}
+      else
         # Few rows can still be too large.
-        with :too_large <- Adapter.part(file, filter, read.view, low, high - low, whole?),
-             do: {:too_large, {low, high}}
+        none when none in [false, :too_large] -> {:too_large, {low, high}}
+        error -> error
+      end
+    else
+      :unknown -> {:too_large, nil}
+      error -> error
+    end
+  end
 
-      {:error, _} = error ->
-        error
+  # In how many rows of a file the limit should be reached, as if each value of a tag had as many, and half as much
+  # again. Nil if that is not known or not few, as a scan is faster then. `cut?` tells whether the first rows can be
+  # outside of the range.
+  defp enough(%{limit: nil}, _, _), do: nil
 
-      {:ok, rows} ->
-        {:too_large, rows}
+  defp enough(%{limit: limit, filter: %{tags: tags}, view: view}, segment, cut?) do
+    sets = for {name, _} <- tags, do: Enum.at(segment.tag_sets, view.tag_at[name])
 
-      :unknown ->
-        {:too_large, nil}
+    if Enum.all?(sets, &is_list/1) do
+      rows =
+        if tags == [], do: limit, else: div(3 * limit * Enum.max(Enum.map(sets, &length/1)), 2)
+
+      rows = if cut?, do: rows + @batch_rows, else: rows
+      if rows <= @part_rows, do: max(rows, 1)
     end
   end
 
@@ -445,13 +468,27 @@ defmodule TempoDB.Merge do
   # The rows of a part that is in memory, a batch at a time.
   defp through(read, %{part: part, at: at} = run, previous) do
     case min(read.give, Adapter.size(part) - at) do
-      0 ->
+      0 when run.rest == nil ->
         :done
+
+      0 ->
+        scan(read, run, run.rest, previous)
 
       count ->
         with {:ok, rows} <- terms(read, Adapter.slice(part, at, count)),
              do: ready(read, run, rows, previous, &through(read, %{run | at: at + count}, &1))
     end
+  end
+
+  # Between two rows of a file, or in all of it with nil.
+  defp scan(read, %{file: file, segment: segment}, rows, previous) do
+    whole? = whole_segment?(read.filter, segment)
+
+    with {:ok, cursor} <-
+           file
+           |> Adapter.cursor(read.filter, read.view, read.batch, whole?, rows)
+           |> Snapshot.opened(read.snapshot),
+         do: forwards(read, %{file: file, cursor: cursor, segment: segment}, previous)
   end
 
   defp forwards(read, run, previous) do

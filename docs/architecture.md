@@ -74,7 +74,10 @@ row of a file, for files of up to 16 million rows. It reads those when a range f
 of 172,800 points that is about 0.7 KiB. Longer ranges are streamed, with the filter in the scan, which starts and ends
 at those rows.
 
-Backwards, reading starts with 2,048 rows and takes four times as many whenever none of them is wanted, up to 32,768.
+With `:limit`, the first rows are read in the same way, if the limit should be reached within 16,384 of them. The sets of
+tag values tell how many that takes, as if each value had as many points, and half as many again are read. If that was
+not enough, a scan goes on from there. Backwards, reading starts with as many, but at least 2,048 unless all are wanted, and
+takes four times as many whenever none of them is wanted, up to 32,768.
 
 **The last point of a file is remembered** for each combination of tags and columns that somebody asked for, also when
 there is none. Files never change, so this stays right until a merge or expiry removes one, and then all of it is
