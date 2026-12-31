@@ -26,6 +26,12 @@ between processes, and a query cannot outlive the one who wants it.
 A crash of the coordinator ends its workers, its log handle and the lock. A supervised instance is
 then started again and recovers. One from `open/2` stays closed.
 
+What readers and writers need to know of the instance is in an ETS table that the coordinator publishes. A lookup
+copies what it finds, so each measurement has rows of its own: its schema with the rollups, its files, and the files of its
+rollups. While all of it was one row, every query and every write copied the metadata of the whole database, which took
+24 ms with 36,500 tables. A change inserts the rows that differ and a new epoch at once. A reader looks at the
+epoch before and after, and begins again if it has changed.
+
 ## Memory and pressure
 
 Buffers are columns in a native library, `native/tempo_db_nif`, by measurement and bucket of five minutes. Rows are

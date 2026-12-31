@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+**Databases with many files are many times faster**, for reads and writes. Functions and the storage format are the same.
+Times are medians of three runs each beside 0.2.0, on a busy computer, with 3,000 tables on disk.
+
+### Changed
+
+- **Queries and writes no longer copy the metadata of the whole database**, only that of their measurement. The latest point of
+  a host took 0.05 ms in place of 9 ms, a day of a small measurement 0.9 ms in place of 12.6 ms, and writing one point 1.3 ms in
+  place of 3.3 ms, most of which is the sync.
+- **Writes go on while a flush or maintenance commits**: two to three times as many get done beside a flush. The longest one
+  takes as long as before.
+- **Batches with points that lack known tags or fields** are fitted by the process that writes: 10,000 points took 25 ms in
+  place of 109 ms.
+- `write_columns/4` is as fast with atoms as names as with strings, and faster with absent tags.
+- **Charts of several aggregates or fields, or beside points in memory**, took 96 ms in place of 323 ms for 28,800 rows. `:increase`
+  from rollups took 209 ms in place of 442 ms.
+- **Aggregates with `:limit` and `:interval` read only the windows that they need**: the newest ten took 3 ms in place of 118 ms. So
+  they can succeed where the whole range would be `:result_too_large`. This is not so for `:increase`.
+- **Queries for points with a small `:limit`** read only the first rows of a file: 2 ms in place of 21 ms for the first 100 of a host.
+- **Files stay open between queries**, up to 64 that nobody reads.
+- `columns/3` and large queries with `:tags` read up to four files ahead: 36 ms in place of 59 ms for ten days of a host.
+- **Late points in memory** no longer make every later query sort their bucket anew.
+- Large writes no longer make readers wait while they are checked, and flushes pack points with tags faster.
+- **Refreshing a rollup** no longer takes longer as the day fills up, as windows without new points are copied as columns.
+- **`verify`, `backup/2`, `restore/2` and `salvage/2`** check several tables at once: 1.5 s in place of 5.2 s for verifying.
+- Opening a database with many packs reads their indexes at once.
+
 ## 0.2.0
 
 **Large results, `:increase` and flushes are several times faster**, as points in memory are now in a native library of
