@@ -330,7 +330,7 @@ defmodule TempoDB.LifecycleTest do
     assert {:ok, _, %{segments_opened: 1, rows_read: 1}} = Reader.latest(db, "m", [])
     assert {:ok, points, %{segments_opened: 6}} = Reader.all(db, "m", [])
     assert length(points) == 60
-    assert TestVM.eventually(fn -> TestVM.open_files(Path.join(dir, "segments")) == 0 end)
+    assert TestVM.eventually(fn -> TestVM.only_idle_files?(db, Path.join(dir, "segments")) end)
 
     # A late file over all hours overlaps each of them.
     :ok =
@@ -341,7 +341,7 @@ defmodule TempoDB.LifecycleTest do
 
     :ok = TempoDB.flush(db)
     assert {:error, {:too_many_open_segments, %{limit: 1}}} = TempoDB.query(db, "m")
-    assert TestVM.eventually(fn -> TestVM.open_files(Path.join(dir, "segments")) == 0 end)
+    assert TestVM.eventually(fn -> TestVM.only_idle_files?(db, Path.join(dir, "segments")) end)
     :ok = TempoDB.close(db)
 
     {:ok, db} = TempoDB.open(dir)

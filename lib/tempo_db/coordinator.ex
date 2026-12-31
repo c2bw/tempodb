@@ -12,6 +12,7 @@ defmodule TempoDB.Coordinator do
     Catalog,
     Compaction,
     Native,
+    OpenFiles,
     Options,
     Plan,
     Rollup,
@@ -92,8 +93,10 @@ defmodule TempoDB.Coordinator do
     verified = :ets.new(:verified, [:set, :public, read_concurrency: true])
     # The last points that were asked for, see TempoDB.Snapshot.
     last = :ets.new(:last, [:set, :public, read_concurrency: true])
-    # Open Vortex file handles for immutable segments, closed when obsolete and unpinned.
+
+    # Open handles of tables in packs, closed when obsolete and unpinned, and of files that nobody reads.
     handles = :ets.new(:handles, [:set, :public, read_concurrency: true])
+    open_files = OpenFiles.new()
     # Published immutable view for lock-free reader snapshots.
     epoch = Catalog.new()
     # The leases that count, for readers that want to know why something is gone.
@@ -132,6 +135,7 @@ defmodule TempoDB.Coordinator do
       verified: verified,
       last: last,
       handles: handles,
+      open_files: open_files,
       epoch_table: epoch,
       epoch: 0,
       # The rows of the last publication, see TempoDB.Catalog.
@@ -920,6 +924,7 @@ defmodule TempoDB.Coordinator do
           [{_, file}] <- [:ets.take(state.handles, id)],
           do: {manifest.generation, file}
 
+    for %{id: id, pack: nil} <- gone, do: OpenFiles.close(state.open_files, id)
     if gone != [], do: :ets.delete_all_objects(state.last)
     # A pack is a file of its own, and stays while one of its tables counts.
     files = Enum.filter(gone, &(&1.pack == nil)) ++ change.empty
@@ -976,7 +981,8 @@ defmodule TempoDB.Coordinator do
     obsolete =
       Enum.reject(state.obsolete, fn {generation, file} ->
         # A number is less than any atom.
-        generation <= oldest and
+        # A reader may have put a handle back since the commit.
+        generation <= oldest and close_files(state, file) and
           Disk.delete(state.disk, Layout.file(state.root, file)) == :ok
       end)
 
@@ -1002,6 +1008,8 @@ defmodule TempoDB.Coordinator do
 
     update_reclaim_flag(state)
   end
+
+  defp close_files(state, file), do: OpenFiles.close(state.open_files, file.id) == :ok
 
   # Points stay in memory and in the log, so nothing is lost.
   defp flush_failed(%{frozen: frozen} = state, reason, staged \\ []) do
@@ -1436,6 +1444,7 @@ defmodule TempoDB.Coordinator do
       verified: state.verified,
       last: state.last,
       handles: state.handles,
+      open_files: state.open_files,
       active_table: state.active.table,
       frozen: frozen
     }
@@ -1522,7 +1531,7 @@ defmodule TempoDB.Coordinator do
 
       :ets.insert(state.lent, {lease})
       readers = :atomics.add_get(state.seq_ref, 3, 1)
-      from_state = Map.take(state, [:root, :verified, :last, :handles, :lent])
+      from_state = Map.take(state, [:root, :verified, :last, :handles, :open_files, :lent])
 
       snapshot =
         snapshot |> Map.merge(from_state) |> Map.merge(%{tables: tables, readers: readers})
@@ -1735,6 +1744,9 @@ defmodule TempoDB.Coordinator do
     if state.job, do: Checkpoint.clean(state.disk, state.root, state.job.id)
     if state.wal, do: WAL.close(state.wal)
 
+    # From here on, readers close what they have.
+    :ets.delete(state.lent)
+    OpenFiles.close_all(state.open_files)
     for {_, file} <- :ets.tab2list(state.handles), do: Adapter.close(file)
     for {_, file} <- state.retired_handles, do: Adapter.close(file)
 

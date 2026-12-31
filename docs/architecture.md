@@ -81,6 +81,11 @@ there is none. Files never change, so this stays right until a merge or expiry r
 dropped. Points in memory and in newer files are always looked at first. There are at most 4,096 of these rows of up to
 1 KiB. The next question after a flush reads the new file once.
 
+**Files stay open** between queries, as opening one and reading its footer takes about as long as a small read. Up to 64
+that nobody reads stay so, with about 0.1 MiB each. A query takes a file out of these and puts it back, so another one at
+the same time opens it again, and nobody closes what others read. A file is closed before it is deleted, or its space
+would not be free.
+
 **Points in memory** are found by their bucket, and in it by their time. Late points are at the end of their bucket. The
 first reader after them works out the order of its rows, which stays until more points come to it. A reader has the lock
 of a bucket for at most 50,000 rows at a time, so that writes do not wait for long.

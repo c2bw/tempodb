@@ -6,7 +6,7 @@ defmodule TempoDB.Snapshot do
   # Native handles and counters are kept in the process dictionary under the lease, so that they
   # close whatever way a query ends, and so that queries of one process can overlap.
 
-  alias TempoDB.{Buffer, Catalog, Client, Options, Plan, Rollup, Schema, Segment}
+  alias TempoDB.{Buffer, Catalog, Client, OpenFiles, Options, Plan, Rollup, Schema, Segment}
   alias TempoDB.Storage.Layout
   alias TempoDB.Storage.Vortex, as: Adapter
 
@@ -28,14 +28,14 @@ defmodule TempoDB.Snapshot do
   @doc "The same for a worker of the instance, whose files nobody deletes meanwhile."
   def with_local(source, max_open, fun) do
     lease = make_ref()
+    snapshot = %{lease: lease, readers: 1, options: %{max_open_segments: max_open}}
+    snapshot = Map.merge(source, snapshot)
     Process.put(key(lease), {[], @counters})
 
     try do
-      fun.(
-        Map.merge(source, %{lease: lease, readers: 1, options: %{max_open_segments: max_open}})
-      )
+      fun.(snapshot)
     after
-      close_all(lease)
+      close_all(snapshot)
     end
   end
 
@@ -187,6 +187,7 @@ defmodule TempoDB.Snapshot do
        verified: e.verified,
        last: e.last,
        handles: e.handles,
+       open_files: e.open_files,
        lent: e.lent,
        tables: [{e.active_table, seq} | List.wrap(e.frozen)],
        readers: e.readers,
@@ -222,8 +223,9 @@ defmodule TempoDB.Snapshot do
     end
   end
 
-  def release(%{lease: lease, owner: owner, lock_free?: true, lent: lent, seq_ref: seq_ref}) do
-    close_all(lease)
+  def release(%{lock_free?: true} = snapshot) do
+    %{lease: lease, owner: owner, lent: lent, seq_ref: seq_ref} = snapshot
+    close_all(snapshot)
 
     try do
       if :ets.take(lent, lease) != [] do
@@ -240,15 +242,22 @@ defmodule TempoDB.Snapshot do
     :ok
   end
 
-  def release(%{lease: lease, owner: owner}) do
-    close_all(lease)
+  def release(%{lease: lease, owner: owner} = snapshot) do
+    close_all(snapshot)
     GenServer.cast(owner, {:release, lease})
   end
 
-  defp close_all(lease) do
+  # Handles come with the ID of their file if they go to `TempoDB.OpenFiles`, or nil. Cursors are in front of
+  # their files.
+  defp close_all(%{lease: lease} = snapshot) do
     {handles, _} = Process.delete(key(lease)) || {[], nil}
-    Enum.each(handles, &Adapter.close/1)
+    Enum.each(handles, &give_back(snapshot, &1))
   end
+
+  defp give_back(_, {handle, nil}), do: Adapter.close(handle)
+
+  defp give_back(%{open_files: table, lent: lent, lease: lease}, {file, id}),
+    do: OpenFiles.put(table, id, file, fn -> :ets.member(lent, lease) end)
 
   @doc """
   Explains an error. When the instance took the snapshot back, tables and files may be gone, and
@@ -263,22 +272,27 @@ defmodule TempoDB.Snapshot do
   def explain(result, _), do: result
 
   @doc "Remembers a native handle, given as the result that brought it."
-  def opened({:ok, handle} = result, %{lease: lease}) do
+  def opened(result, snapshot, id \\ nil)
+
+  def opened({:ok, handle} = result, %{lease: lease}, id) do
     {handles, counters} = Process.get(key(lease))
-    Process.put(key(lease), {[handle | handles], counters})
+    Process.put(key(lease), {[{handle, id} | handles], counters})
     result
   end
 
-  def opened(error, _), do: error
+  def opened(error, _, _), do: error
 
-  def close(%{lease: lease}, handle) do
+  @doc "Closes a handle, or gives it back to others. Those of tables in packs are not the caller's, and stay open."
+  def close(%{lease: lease} = snapshot, handle) do
     {handles, counters} = Process.get(key(lease))
 
-    if handle in handles do
-      Process.put(key(lease), {List.delete(handles, handle), counters})
-      Adapter.close(handle)
-    else
-      :ok
+    case List.keytake(handles, handle, 0) do
+      {found, handles} ->
+        Process.put(key(lease), {handles, counters})
+        give_back(snapshot, found)
+
+      nil ->
+        :ok
     end
   end
 
@@ -298,7 +312,7 @@ defmodule TempoDB.Snapshot do
       result = fun.()
       {result, counters(snapshot)}
     after
-      close_all(lease)
+      close_all(snapshot)
     end
   end
 
@@ -351,34 +365,30 @@ defmodule TempoDB.Snapshot do
   def open(snapshot, segment, first? \\ true) do
     if first?, do: count(snapshot, :segments_opened)
 
-    # Cache in-memory packed Vortex.File handles (e.g. rollup tables) — zero OS file descriptors.
-    if segment.pack != nil do
-      case cached_handle(snapshot, segment.id) do
-        {:ok, file} ->
-          {:ok, file}
+    if segment.pack, do: open_packed(snapshot, segment), else: open_file(snapshot, segment)
+  end
 
-        :miss ->
-          with {:ok, source} <- source(snapshot, segment) do
-            case Adapter.open(source, schema(snapshot, segment)) do
-              {:error, {:corrupt_segment, %{reason: reason}}} ->
-                corrupt(snapshot, segment, reason)
+  # These are in memory, and shared by all who read them.
+  defp open_packed(snapshot, segment) do
+    with :miss <- cached_handle(snapshot, segment.id),
+         {:ok, file} <- open_new(snapshot, segment),
+         do: cache_or_track(snapshot, segment.id, file)
+  end
 
-              {:ok, file} ->
-                cache_or_track(snapshot, segment.id, file)
+  defp open_file(%{open_files: table} = snapshot, %{id: id} = segment) do
+    file = OpenFiles.take(table, id)
+    result = if file, do: {:ok, file}, else: open_new(snapshot, segment)
+    opened(result, snapshot, id)
+  end
 
-              error ->
-                error
-            end
-          end
-      end
-    else
-      with {:ok, source} <- source(snapshot, segment) do
-        case Adapter.open(source, schema(snapshot, segment)) do
-          {:error, {:corrupt_segment, %{reason: reason}}} -> corrupt(snapshot, segment, reason)
-          result -> opened(result, snapshot)
-        end
-      end
-    end
+  # A worker reads files that others soon do not need any more.
+  defp open_file(snapshot, segment), do: snapshot |> open_new(segment) |> opened(snapshot)
+
+  defp open_new(snapshot, segment) do
+    with {:ok, source} <- source(snapshot, segment),
+         {:error, {:corrupt_segment, %{reason: reason}}} <-
+           Adapter.open(source, schema(snapshot, segment)),
+         do: corrupt(snapshot, segment, reason)
   end
 
   defp cached_handle(%{handles: table}, id) when table != nil do

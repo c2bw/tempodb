@@ -78,6 +78,13 @@ defmodule TempoDB.TestVM do
         do: (count -> count + 1)
   end
 
+  @doc "Whether an instance has exactly those files open that wait for the next query, and no reader left one."
+  def only_idle_files?(db, path) do
+    {:ok, context} = TempoDB.Client.context(db)
+    {_, %{open_files: idle}} = TempoDB.Catalog.current(context.epoch)
+    open_files(path) == :ets.info(idle, :size)
+  end
+
   def rss_kb do
     [_, kb] = Regex.run(~r/VmRSS:\s+(\d+) kB/, File.read!("/proc/self/status"))
     String.to_integer(kb)

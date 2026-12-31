@@ -230,7 +230,8 @@ defmodule TempoDB.ParallelTest do
     end
 
     :erlang.garbage_collect()
-    assert TestVM.eventually(fn -> TestVM.open_files(segments) == 0 end)
+    assert TestVM.eventually(fn -> TestVM.only_idle_files?(db, segments) end)
+    assert TestVM.open_files(damaged) == 0
     assert {:ok, %{active_readers: 0}} = TempoDB.info(db)
     # The caller goes on, also one that traps exits, and gets no stray messages.
     refute_received _

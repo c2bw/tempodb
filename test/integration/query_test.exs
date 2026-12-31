@@ -355,7 +355,7 @@ defmodule TempoDB.QueryTest do
     assert {:ok, %{active_readers: 0}} = TempoDB.info(db)
 
     assert TempoDB.TestVM.eventually(fn ->
-             TempoDB.TestVM.open_files(Path.join(dir, "segments")) == 0
+             TempoDB.TestVM.only_idle_files?(db, Path.join(dir, "segments"))
            end)
 
     assert_raise TempoDB.Error, ~r/unknown_measurement/, fn ->
