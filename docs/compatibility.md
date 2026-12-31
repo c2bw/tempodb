@@ -53,7 +53,7 @@ TempoDB and two dependencies have precompiled native libraries:
 | Library | Tested | Used for |
 | --- | --- | --- |
 | TempoDB | NIF 2.16 | Everything. On other systems it compiles with a warning, and no database opens. `TEMPO_DB_BUILD_FROM_SOURCE=1` builds it with Rust |
-| Vortex | 0.1.9, NIF 2.16 | All files with data |
+| Vortex | 0.1.10, NIF 2.16 | All files with data |
 | Downsampler | 0.2.1 | Queries with `:downsample` only. Needs glibc 2.34 or later, or musl. Without the library these queries return `:native_unavailable` |
 
 ## Limits

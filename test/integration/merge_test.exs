@@ -140,7 +140,8 @@ defmodule TempoDB.MergeTest do
     segments = three(context, fn i -> rem(i * 7919, 2500) * 1000 end)
     wanted = by_rows(context.source, segments)
 
-    for limits <- [{2_000, 64 * 1024 * 1024}, {1_000_000, 30_000}] do
+    # Vortex can keep up to 16 KiB for a few rows of a table, and there are three.
+    for limits <- [{2_000, 64 * 1024 * 1024}, {1_000_000, 60_000}] do
       {_, rows, kinds} = merged(context, segments, limits)
       assert rows == wanted
       assert length(kinds) > 3 and Enum.uniq(kinds) == [:table]

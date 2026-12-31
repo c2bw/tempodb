@@ -162,6 +162,26 @@ Peaks of memory were about the same, as were writes, reads during writes and ope
 
 Memory, sizes of files, single points, queries that return points, exports and opening after a crash were about the same.
 
+**Vortex 0.1.10 beside 0.1.9**, on 2026-12-31, in turns, with TempoDB after 0.2.0. Averages of three runs each, and of six with
+60 queries each for the row with 30 days:
+
+| | 0.1.9 | 0.1.10 |
+| --- | --- | --- |
+| Last hour of all hosts, 30 days stored | 4.09 ms | 3.59 ms |
+| Last 12 hours of all hosts | 66 ms | 60 ms |
+| One hour of one host | 1.53 ms | 1.48 ms |
+| 24 h of one host, by 5 min | 3.77 ms | 3.68 ms |
+| 24 h of all hosts, by 5 min | 6.00 ms | 6.13 ms |
+| 30 days by hour, from points | 80.8 ms | 85.1 ms |
+| Stream of 5.2 million points | 4.80 s | 4.98 s |
+| Loading, points/s | 476,484 | 454,591 |
+| Rollups, 1 measurement | 0.43 s | 0.34 s |
+| Merging, 1 measurement | 0.71 s | 0.68 s |
+| Merging, 100 measurements | 1.57 s | 1.71 s |
+
+Most of these differences are within what runs of one version differ by. The 30 days by hour also took 5% more time of the
+processors. Sizes of files, peaks of memory, single writes and charts beside a flush were about the same.
+
 ## Indexes on tags
 
 `MIX_ENV=prod mix run bench/index.exs` compares three ways to find the points with one value of a tag:

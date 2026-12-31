@@ -31,7 +31,7 @@ defmodule TempoDB.MixProject do
 
   defp deps do
     [
-      {:vortex, "~> 0.1.9"},
+      {:vortex, "~> 0.1.10"},
       {:rustler, "~> 0.38.0", runtime: false},
       {:rustler_precompiled, "~> 0.10"},
       {:downsampler, "~> 0.2.1"},

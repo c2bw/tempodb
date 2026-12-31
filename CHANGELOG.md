@@ -27,6 +27,7 @@ Times are medians of three runs each beside 0.2.0, on a busy computer, with 3,00
 - **Refreshing a rollup** no longer takes longer as the day fills up, as windows without new points are copied as columns.
 - **`verify`, `backup/2`, `restore/2` and `salvage/2`** check several tables at once: 1.5 s in place of 5.2 s for verifying.
 - Opening a database with many packs reads their indexes at once.
+- Needs Vortex 0.1.10.
 
 ## 0.2.0
 
