@@ -1,13 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
+
+**One query can return the charts of several series**, which is several times faster than a query for each if there are many.
+The storage format and the results of all other queries are the same, so nothing has to change in applications. As before any
+update, make a `TempoDB.backup/2`.
 
 ### Added
 
 - **Charts of several series from one query**: `:downsample` takes `:group_by`, which returns a chart for each series, and
   `:select` takes lists of names, which are charts of their own. The points are found only once: four charts of a container
-  with 40 IDs took 232 ms in place of 970 ms for a query each. See "Several charts at once" in `TempoDB.Query`. Other
-  queries return the same as before.
+  with 40 IDs took 232 ms in place of 970 ms for a query each. See "Several charts at once" in `TempoDB.Query`.
 
 ## 0.2.1
 
