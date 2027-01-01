@@ -180,6 +180,13 @@ Three fields of one host, down to 1,200 points, with the data of three hosts:
 
 In another database of the same size, 30 days took 82 ms, and 201 ms with 52 late points that made it sort.
 
+**Several charts** of one query share the reading. With `:group_by`, Vortex takes each batch apart by series. Points in
+memory become a table of Vortex for that, as their tags are needed row by row. Each series is then joined
+and selected on its own, for each list of `:select`. Four charts of a container that was created 40 times in seven days,
+with the data of 25 containers, took 232 ms in place of 970 ms for 160 queries, four at a time, and a fifth of the CPU time.
+For a container with one series it was 157 ms in place of 133 ms, with two thirds of the CPU time, as the four queries had
+used four threads. This was on a busy computer.
+
 ## Decisions
 
 ### A helper process holds the lock

@@ -26,7 +26,7 @@ anything.
 | `:snapshot_expired` | A query or stream ran longer than `:max_read_time`. It held back the deletion of files. Read in smaller ranges, or raise the option. |
 | `{:overflow, _}` | A sum or mean of floats is beyond their range. |
 | `{:result_too_large, _}` | Ask for a shorter range, give a `:limit`, or raise `:max_result_points`. With `:downsample`, it is `:max_result_bytes` that limits the points read. |
-| `{:several_series, %{tags: [one, other]}}` | `:downsample` needs points with the same tags. Name in `:tags` the one that `one` and `other` differ in. |
+| `{:several_series, %{tags: [one, other]}}` | `:downsample` needs points with the same tags. Name in `:tags` the one that `one` and `other` differ in, or in `:group_by` for a chart of each. |
 | `{:resolution_too_low, %{minimum: n}}` | There are more gaps than the points can show. Ask for `n` points, raise `:max_gap`, or leave out `gap_policy: :strict`. |
 | `{:too_many_open_segments, _}` | Very many files overlap in time, from many late points and small flushes. Ask for a shorter range or raise `:max_open_segments`. |
 | `{:corrupt_segment, _}` | A file is missing or changed. Other ranges can still be read when only the contents differ. A missing file, or one of another size, prevents opening. See [damage](#damage). |

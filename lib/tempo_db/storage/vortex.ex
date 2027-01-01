@@ -876,6 +876,56 @@ defmodule TempoDB.Storage.Vortex do
     end
   end
 
+  @doc """
+  Reads the next batch as `next_packed/2` does, but with a part for each series in it. `fixed` has the values of tags
+  that the filter of the cursor asks for.
+  """
+  def next_apart(cursor, view, fixed) do
+    case Cursor.next(cursor, timeout: @timeout) do
+      {:ok, batch} -> apart(batch, view, fixed)
+      :eof -> :eof
+      error -> translate(error, nil)
+    end
+  end
+
+  @doc "The parts of a table, one for each series in it."
+  def apart(table, view, fixed) do
+    open = Enum.reject(view.tags, fn {name, _} -> is_map_key(fixed, name) end)
+
+    with {:ok, found} <- if(open == [], do: {:ok, [{}]}, else: series(table, %{tags: open})) do
+      found
+      |> Enum.reduce_while([], fn values, parts ->
+        own = open |> Enum.map(&elem(&1, 0)) |> Enum.zip(Tuple.to_list(values))
+
+        with {:ok, rows} <- if(match?([_], found), do: {:ok, table}, else: only(table, own)),
+             {:ok, columns} <- pack(rows, view) do
+          tags = Map.merge(fixed, Map.new(own))
+          series = view.tags |> Enum.map(&tags[elem(&1, 0)]) |> List.to_tuple()
+          {:cont, [{Array.length(rows), [series], columns} | parts]}
+        else
+          error -> {:halt, error}
+        end
+      end)
+      |> case do
+        parts when is_list(parts) -> {:ok, parts}
+        error -> translate(error, nil)
+      end
+    else
+      error -> translate(error, nil)
+    end
+  end
+
+  defp only(table, tags) do
+    present = names(table)
+
+    conditions =
+      for {name, value} <- tags, column = "tag:" <> name, column in present do
+        if value, do: Expr.eq(Expr.col(column), value), else: Expr.is_null(Expr.col(column))
+      end
+
+    Array.filter(table, Expr.all_of(conditions))
+  end
+
   defp series(batch, view) do
     names = Enum.map(view.tags, &("tag:" <> elem(&1, 0)))
     found = names(batch)

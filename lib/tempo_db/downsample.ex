@@ -1,6 +1,6 @@
 defmodule TempoDB.Downsample do
   @moduledoc false
-  # Selects the points of one series that matter for a chart, with the library Downsampler.
+  # Selects the points of each series that matter for a chart, with the library Downsampler.
   #
   # Files are read as packed columns, several at once, and the selection runs in the native library, so
   # only the selected points become terms. It is always the native library: without one for this
@@ -13,7 +13,10 @@ defmodule TempoDB.Downsample do
   alias TempoDB.{Buffer, Merge, Plan, Point, Snapshot}
   alias TempoDB.Storage.Vortex, as: Adapter
 
-  @doc "Returns `{:ok, segments}`, a list of points for each stretch without a gap, or an error."
+  @doc """
+  Returns `{:ok, charts}` or an error. A chart has the `tags` of its group, the fields of its `select`, and `segments`, a
+  list of points for each stretch without a gap.
+  """
   def run(snapshot, plan, view) do
     filter = plan |> Plan.after_floor(snapshot.floor) |> Plan.filter()
 
@@ -24,11 +27,86 @@ defmodule TempoDB.Downsample do
     limit = snapshot.options.max_result_bytes
 
     with :ok <- native(),
-         {:ok, parts, tags} <- read(snapshot, filter, view, div(limit, width)),
-         {:ok, columns} <- join(parts, view) do
-      select(columns, tags, plan, view)
+         {:ok, series} <- read(snapshot, filter, view, div(limit, width), plan.group_by != []),
+         {:ok, groups} <- groups(series, plan, view) do
+      charts(groups, plan, view)
     else
       :too_many -> {:error, {:result_too_large, %{option: :max_result_bytes, limit: limit}}}
+      error -> error
+    end
+  end
+
+  # The tags that name a group must leave only one series in it.
+  defp groups(series, plan, view) do
+    groups =
+      for {tags, parts} <- series do
+        all = names(view, tags)
+        {Map.new(plan.group_by, &{&1, all[&1]}), tags, parts}
+      end
+
+    groups = Enum.sort_by(groups, fn {own, _, _} -> Enum.map(plan.group_by, &own[&1]) end)
+
+    groups
+    |> Enum.zip(Enum.drop(groups, 1))
+    |> Enum.find(fn {{own, _, _}, {next, _, _}} -> own == next end)
+    |> case do
+      nil -> {:ok, groups}
+      {{_, tags, _}, {_, other, _}} -> several(tags, other, view)
+    end
+  end
+
+  # Every series gets a part of the resolution, by its number of points.
+  defp charts(groups, plan, view) do
+    all = groups |> Enum.map(fn {_, _, parts} -> rows(parts) end) |> Enum.sum()
+    least = if plan.downsample == :m4, do: 4, else: 2
+    names = plan.charts || [Enum.map(view.fields, &elem(&1, 0))]
+
+    groups
+    |> Enum.reduce_while([], fn {own, tags, parts}, done ->
+      plan =
+        if match?([_], groups),
+          do: plan,
+          else: %{plan | resolution: max(least, ceil(plan.resolution * rows(parts) / all))}
+
+      with {:ok, columns} <- join(parts, view),
+           {:ok, lines} <- lines(columns, tags, names, plan, view) do
+        {:cont, [Enum.zip_with(names, lines, &%{tags: own, select: &1, segments: &2}) | done]}
+      else
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      # Chart by chart, each with its groups in order.
+      done when is_list(done) ->
+        {:ok, done |> Enum.reverse() |> Enum.zip_with(& &1) |> Enum.concat()}
+
+      error ->
+        error
+    end
+  end
+
+  defp lines([times, seqs | fields], tags, charts, plan, view) do
+    found =
+      Enum.zip([view.fields, view.types, fields])
+      |> Map.new(fn {{name, _} = field, type, column} -> {name, {field, type, column}} end)
+
+    Enum.reduce_while(charts, [], fn names, done ->
+      {own, types, columns} =
+        names
+        |> Enum.map(&found[&1])
+        |> Enum.reduce({[], [], []}, fn {f, t, c}, {fs, ts, cs} ->
+          {[f | fs], [t | ts], [c | cs]}
+        end)
+
+      own = %{view | fields: Enum.reverse(own)} |> Map.put(:types, Enum.reverse(types))
+
+      case select([times, seqs | Enum.reverse(columns)], tags, plan, own) do
+        {:ok, segments} -> {:cont, [segments | done]}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      done when is_list(done) -> {:ok, Enum.reverse(done)}
       error -> error
     end
   end
@@ -41,7 +119,8 @@ defmodule TempoDB.Downsample do
 
   ## Reading
 
-  defp read(snapshot, filter, view, max_rows) do
+  # Returns the parts of each series. Without `apart?` there may only be one.
+  defp read(snapshot, filter, view, max_rows, apart?) do
     files =
       for s <- snapshot.segments,
           s.max_ts >= filter.from and s.min_ts < filter.to and filter.from < filter.to,
@@ -53,15 +132,19 @@ defmodule TempoDB.Downsample do
     threads = if Snapshot.much_in_memory?(snapshot), do: threads + 1, else: threads
 
     read = fn
-      :memory -> read_memory(snapshot, filter, view, max_rows)
-      segment -> read_file(snapshot, segment, filter, view, max_rows)
+      :memory -> read_memory(snapshot, filter, view, max_rows, apart?)
+      segment -> read_file(snapshot, segment, filter, view, max_rows, apart?)
     end
 
     snapshot
     |> Snapshot.read_all([:memory | files], min(max_open, threads), read)
     |> Enum.reduce_while({:ok, [], nil, 0}, fn found, {:ok, parts, tags, count} ->
       with {:ok, more} <- found,
-           {:ok, tags} <- same_series(Enum.flat_map(more, &elem(&1, 1)), tags, view),
+           {:ok, tags} <-
+             if(apart?,
+               do: {:ok, tags},
+               else: same_series(Enum.flat_map(more, &elem(&1, 1)), tags, view)
+             ),
            count = count + rows(more),
            true <- count <= max_rows || :too_many do
         {:cont, {:ok, more ++ parts, tags, count}}
@@ -70,21 +153,36 @@ defmodule TempoDB.Downsample do
       end
     end)
     |> case do
-      {:ok, parts, tags, _} -> {:ok, parts, tags}
-      error -> error
+      {:ok, [], _, _} ->
+        {:ok, []}
+
+      {:ok, parts, _, _} when apart? ->
+        {:ok, Enum.group_by(parts, fn {_, [tags], _} -> tags end) |> Map.to_list()}
+
+      {:ok, parts, tags, _} ->
+        {:ok, [{tags, parts}]}
+
+      error ->
+        error
     end
   end
 
   defp rows(parts), do: parts |> Enum.map(&elem(&1, 0)) |> Enum.sum()
 
-  defp read_file(snapshot, segment, filter, view, max_rows) do
+  defp read_file(snapshot, segment, filter, view, max_rows, apart?) do
     fixed = fixed_series(filter, view)
+    tags = Map.new(filter.tags)
+
+    next =
+      if apart?,
+        do: &Adapter.next_apart(&1, view, tags),
+        else: &Adapter.next_packed(&1, view, fixed)
 
     with {:ok, file} <- Snapshot.open(snapshot, segment),
          {:ok, cursor} <-
            file |> Adapter.packed_cursor(filter, view) |> Snapshot.opened(snapshot),
          {:ok, parts} <-
-           drain(fn -> Adapter.next_packed(cursor, view, fixed) end, snapshot, max_rows) do
+           drain(fn -> next.(cursor) end, snapshot, max_rows) do
       Snapshot.close(snapshot, cursor)
       Snapshot.close(snapshot, file)
       {:ok, parts}
@@ -107,6 +205,12 @@ defmodule TempoDB.Downsample do
       {:ok, {0, _, _}} ->
         drain(next, snapshot, left, parts)
 
+      {:ok, more} when is_list(more) ->
+        rows = rows(more)
+        Snapshot.count(snapshot, :batches_read)
+        Snapshot.count(snapshot, :rows_read, rows)
+        if rows > left, do: :too_many, else: drain(next, snapshot, left - rows, more ++ parts)
+
       {:ok, {rows, _, _} = part} ->
         Snapshot.count(snapshot, :batches_read)
         Snapshot.count(snapshot, :rows_read, rows)
@@ -124,7 +228,7 @@ defmodule TempoDB.Downsample do
   end
 
   # Buffers can share times. Then their parts are sorted later, as those of files.
-  defp read_memory(snapshot, filter, view, max_rows) do
+  defp read_memory(snapshot, filter, view, max_rows, apart?) do
     fields = Enum.zip_with(view.fields, view.types, fn {_, place}, type -> {place, type} end)
     columns = %{tags: Enum.map(view.tags, &elem(&1, 1)), fields: fields}
 
@@ -132,9 +236,22 @@ defmodule TempoDB.Downsample do
       query = snapshot |> Merge.memory_query(filter, view, :asc, last_seq) |> Map.merge(columns)
       left = max_rows - rows(parts)
 
-      case pack_memory(table, query, Buffer.start(query), left, parts) do
+      pack =
+        if apart?,
+          do:
+            &apart_memory(
+              table,
+              %{query | count: 8_192},
+              &1,
+              left,
+              parts,
+              {view, Map.new(filter.tags)}
+            ),
+          else: &pack_memory(table, query, &1, left, parts)
+
+      case pack.(Buffer.start(query)) do
         {:ok, parts} -> {:cont, {:ok, parts}}
-        :too_many -> {:halt, :too_many}
+        error -> {:halt, error}
       end
     end)
   rescue
@@ -158,11 +275,36 @@ defmodule TempoDB.Downsample do
     end
   end
 
+  # Here each row needs its tags, which a table of Vortex has.
+  defp apart_memory(_, _, :done, _, parts, _), do: {:ok, parts}
+
+  defp apart_memory(table, query, place, left, parts, {view, fixed} = how) do
+    schema = %{
+      tags: Enum.map(view.tags, &elem(&1, 0)),
+      fields: Enum.zip_with(view.fields, view.types, fn {name, _}, type -> {name, type} end)
+    }
+
+    case Buffer.table(table, query, place) do
+      {{0, _, _, _}, next} ->
+        apart_memory(table, query, next, left, parts, how)
+
+      {{rows, _, _, _}, _} when rows > left ->
+        :too_many
+
+      {{rows, _, _, _} = packed, next} ->
+        with {:ok, made} <- Adapter.from_packed(packed, schema),
+             {:ok, more} <- Adapter.apart(made, view, fixed),
+             do: apart_memory(table, query, next, left - rows, more ++ parts, how)
+    end
+  end
+
   defp same_series([tags | series], nil, view), do: same_series(series, tags, view)
   defp same_series([tags | series], tags, view), do: same_series(series, tags, view)
   defp same_series([], tags, _), do: {:ok, tags}
 
-  defp same_series([other | _], tags, view),
+  defp same_series([other | _], tags, view), do: several(tags, other, view)
+
+  defp several(tags, other, view),
     do: {:error, {:several_series, %{tags: [names(view, tags), names(view, other)]}}}
 
   defp names(view, tags) do
@@ -173,8 +315,6 @@ defmodule TempoDB.Downsample do
   end
 
   ## Joining
-
-  defp join([], _), do: {:ok, nil}
 
   defp join(parts, view) do
     parts = for {_, _, [times, seqs | _] = columns} <- parts, do: {ends(times, seqs), columns}
@@ -209,8 +349,6 @@ defmodule TempoDB.Downsample do
   defp in_order?([_]), do: true
 
   ## Selecting
-
-  defp select(nil, _, _, _), do: {:ok, []}
 
   defp select([times, _ | fields], tags, plan, view) do
     columns =

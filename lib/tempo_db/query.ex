@@ -23,13 +23,13 @@ defmodule TempoDB.Query do
       Everything by default.
     * `tags` - a map or keyword list of names and values. A point must have all of them.
     * `select` - the names of the fields to return. All by default, and all that hold numbers for
-      an aggregate other than `:count`.
+      an aggregate other than `:count`. With `:downsample` also [several lists of names](#module-several-charts-at-once).
     * `order` - `:asc` by time, the default, or `:desc`.
     * `limit` - the most points or buckets to return, the first ones in the order asked for.
     * `aggregate` - `:count`, `:sum`, `:min`, `:max`, `:mean` or `:increase`, or a list of them.
     * `interval` - `{:minutes, 5}`: aggregate for each window of this length. Windows start at
       multiples of it since 1970-01-01 UTC, also before then.
-    * `group_by` - names of tags: aggregate for each combination of their values.
+    * `group_by` - names of tags: aggregate or downsample for each combination of their values.
     * `rollups` - `false` reads the points themselves, even where a rollup gives the same.
     * `downsample`, `resolution`, `max_gap`, `gap_policy` and `segments` - see
       [downsampling](#module-downsampling).
@@ -92,7 +92,7 @@ defmodule TempoDB.Query do
       draws no line across an outage. Otherwise all points are in one list.
 
   The points must belong to one series, meaning that they have the same tags. Otherwise the error is
-  `:several_series`, and `:tags` have to say which. Only fields with numbers can be selected, and
+  `:several_series`, and `:tags` have to say which, or `:group_by` has to tell them apart. Only fields with numbers can be selected, and
   without `:select` those are all.
 
   With `:multivariate`, a point that lacks one of the fields is not selected and is a gap for all. Fields
@@ -103,6 +103,31 @@ defmodule TempoDB.Query do
   has integers. With the default that is 1.5 million points of three fields with floats. `:aggregate` and `:limit` do not go with this. The selection
   runs in a native library, which Downsampler has for Linux. Where there is none, the error is
   `:native_unavailable`.
+
+  ## Several charts at once
+
+  Finding the points takes a good part of the time of such a query. So one query for several charts is quicker than one
+  for each, above all for many series with few points:
+
+      TempoDB.query(db, "hardware",
+        range: {:last, 7, :days},
+        tags: [app: "shop"],
+        group_by: [:container_id],
+        select: [[:cpu, :memory], [:disk]],
+        downsample: :multivariate,
+        resolution: {:points, 400}
+      )
+
+  `group_by` returns a chart for each combination of values of these tags, and each must be one series.
+  `select` with lists returns a chart for each list, and each list selects points of its own. Either of them makes
+  the result a list of maps, by the lists of `select` and then by the values of the tags:
+
+      %{tags: %{"container_id" => "a1"}, select: ["cpu", "memory"], points: [...]}
+
+  With `segments: true`, the map has `segments` in place of `points`. Each list of `select` has the whole `resolution`.
+  The groups share it by their numbers of points, rounded up, and each gets at least 2, or 4 for `:m4`. So there can be
+  a few more points than that. `:max_result_points` holds for all charts together, and so does `:max_result_bytes` for
+  what is read, where a field in several lists counts once.
   """
 
   @enforce_keys [:measurement]
@@ -133,7 +158,7 @@ defmodule TempoDB.Query do
           measurement: name(),
           range: range() | nil,
           tags: Enumerable.t({name(), String.t()}) | nil,
-          select: [name()] | nil,
+          select: [name()] | [[name()]] | nil,
           order: :asc | :desc | nil,
           limit: pos_integer() | nil,
           aggregate: aggregate() | [aggregate()] | nil,
@@ -163,8 +188,8 @@ defmodule TempoDB.Query do
   @spec tags(t(), Enumerable.t({name(), String.t()})) :: t()
   def tags(query, tags), do: %{query | tags: tags}
 
-  @doc "Only these fields."
-  @spec select(t(), [name()]) :: t()
+  @doc "Only these fields, or a list of them for each chart, see [several charts at once](#module-several-charts-at-once)."
+  @spec select(t(), [name()] | [[name()]]) :: t()
   def select(query, fields), do: %{query | select: fields}
 
   @doc "`:asc` or `:desc` by time."
@@ -183,7 +208,7 @@ defmodule TempoDB.Query do
   @spec interval(t(), pos_integer(), unit()) :: t()
   def interval(query, count, unit), do: %{query | interval: {unit, count}}
 
-  @doc "Groups for the aggregate, by the values of tags."
+  @doc "Groups for the aggregate or the downsampling, by the values of tags."
   @spec group_by(t(), [name()]) :: t()
   def group_by(query, tags), do: %{query | group_by: tags}
 

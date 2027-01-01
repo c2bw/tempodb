@@ -23,6 +23,8 @@ defmodule TempoDB.Plan do
     :measurement,
     :limit,
     :select,
+    # The fields of each chart, when `select` has lists of them.
+    :charts,
     :aggregates,
     :interval,
     :downsample,
@@ -60,7 +62,7 @@ defmodule TempoDB.Plan do
          :ok <- Options.known(opts, allowed),
          {:ok, {from, to}} <- range(opts[:range], options),
          {:ok, tags} <- tags(opts[:tags], options),
-         {:ok, select} <- names(opts[:select], :select, options),
+         {:ok, select, charts} <- select(opts[:select], opts, options),
          {:ok, order} <- one_of(Keyword.get(opts, :order, :asc), :order, [:asc, :desc]),
          {:ok, limit} <- limit(opts[:limit], options.max_result_points),
          {:ok, aggregates} <- aggregates(opts[:aggregate]),
@@ -76,6 +78,7 @@ defmodule TempoDB.Plan do
          to: to,
          tags: tags,
          select: select,
+         charts: charts,
          order: order,
          limit: limit,
          aggregates: aggregates,
@@ -160,6 +163,32 @@ defmodule TempoDB.Plan do
   end
 
   defp invalid_tags, do: Options.invalid(:tags, "a map or keyword list of names and strings")
+
+  # Lists of names are charts of their own, that one query reads together.
+  defp select([[_ | _] | _] = lists, opts, options) do
+    checked =
+      Enum.reduce_while(lists, [], fn names, done ->
+        case is_list(names) && names(names, :select, options) do
+          {:ok, [_ | _] = names} -> {:cont, [names | done]}
+          _ -> {:halt, nil}
+        end
+      end)
+
+    cond do
+      checked == nil ->
+        Options.invalid(:select, "names, or lists of different names")
+
+      opts[:downsample] == nil ->
+        Options.invalid(:select, "a :downsample beside lists of names")
+
+      true ->
+        {:ok, checked |> Enum.reverse() |> Enum.concat() |> Enum.uniq(), Enum.reverse(checked)}
+    end
+  end
+
+  defp select(names, _, options) do
+    with {:ok, names} <- names(names, :select, options), do: {:ok, names, nil}
+  end
 
   defp names(nil, _, _), do: {:ok, nil}
   defp names([], :tags, _), do: {:ok, nil}
@@ -250,7 +279,10 @@ defmodule TempoDB.Plan do
     do: Options.invalid(:resolution, "{:points, count} with a count from #{least} to #{max}")
 
   defp needs_aggregate(nil, opts) do
-    case Enum.find([:interval, :group_by, :rollups], &(opts[&1] != nil)) do
+    options =
+      if opts[:downsample], do: [:interval, :rollups], else: [:interval, :group_by, :rollups]
+
+    case Enum.find(options, &(opts[&1] != nil)) do
       nil -> :ok
       option -> Options.invalid(option, "an :aggregate beside it")
     end
@@ -289,7 +321,8 @@ defmodule TempoDB.Plan do
           plan.downsample != nil and (wrong || fields == []) ->
             Options.invalid(:downsample, "fields that hold numbers")
 
-          plan.downsample not in [nil, :multivariate] and length(fields) > 1 ->
+          plan.downsample not in [nil, :multivariate] and
+              Enum.any?(plan.charts || [fields], &(length(&1) > 1)) ->
             Options.invalid(:downsample, ":multivariate for several fields, or one in :select")
 
           wrong ->

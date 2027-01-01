@@ -115,6 +115,14 @@ defmodule TempoDB do
           values: %{String.t() => number() | nil | %{Query.aggregate() => number() | nil}}
         }
 
+  @typedoc "One of several charts of a query with `:downsample`, see `TempoDB.Query`."
+  @type chart :: %{
+          required(:tags) => %{String.t() => String.t() | nil},
+          required(:select) => [String.t()],
+          optional(:points) => [Point.t()],
+          optional(:segments) => [[Point.t()]]
+        }
+
   @typedoc "Points as columns, all of the same length, see `columns/3`."
   @type columns :: %{
           timestamps: [integer()],
@@ -769,7 +777,7 @@ defmodule TempoDB do
   partly.
   """
   @spec query(db(), Query.name(), keyword()) ::
-          {:ok, [Point.t()] | [[Point.t()]] | [bucket()]} | {:error, reason()}
+          {:ok, [Point.t()] | [[Point.t()]] | [bucket()] | [chart()]} | {:error, reason()}
   def query(db, measurement, opts \\ []) do
     with {:ok, rows, _stats} <- Reader.all(db, measurement, opts), do: {:ok, rows}
   end
@@ -851,7 +859,7 @@ defmodule TempoDB do
 
   @doc "Runs a `TempoDB.Query`, with the result of `query/3`."
   @spec all(Query.t(), db()) ::
-          {:ok, [Point.t()] | [[Point.t()]] | [bucket()]} | {:error, reason()}
+          {:ok, [Point.t()] | [[Point.t()]] | [bucket()] | [chart()]} | {:error, reason()}
   def all(%Query{} = query, db) do
     with {:ok, rows, _stats} <- Reader.all(db, query), do: {:ok, rows}
   end

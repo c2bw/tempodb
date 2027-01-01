@@ -85,6 +85,7 @@ defmodule TempoDB.Reader do
   defp kind(%{downsample: nil}), do: :aggregate
   defp kind(_), do: :downsample
 
+  defp count([%{select: _} | _] = charts, _), do: charts |> Enum.map(&points_of/1) |> Enum.sum()
   defp count(segments, %{segments?: true}), do: segments |> Enum.map(&length/1) |> Enum.sum()
   defp count(%{timestamps: times}, _), do: length(times)
   defp count(%{points: count}, _), do: count
@@ -107,13 +108,17 @@ defmodule TempoDB.Reader do
   end
 
   defp rows(snapshot, %{downsample: algorithm} = plan, view) when algorithm != nil do
-    with {:ok, segments} <- Downsample.run(snapshot, plan, view) do
-      segments =
-        if plan.order == :desc,
-          do: Enum.reduce(segments, [], &[Enum.reverse(&1) | &2]),
-          else: segments
+    with {:ok, charts} <- Downsample.run(snapshot, plan, view) do
+      cond do
+        plan.group_by == [] and plan.charts == nil ->
+          {:ok, charts |> segments() |> line(plan)}
 
-      {:ok, if(plan.segments?, do: segments, else: Enum.concat(segments))}
+        Enum.sum(Enum.map(charts, &points_of/1)) > snapshot.options.max_result_points ->
+          too_large(:max_result_points, snapshot.options)
+
+        true ->
+          {:ok, Enum.map(charts, &chart(&1, plan))}
+      end
     end
   end
 
@@ -122,6 +127,27 @@ defmodule TempoDB.Reader do
   end
 
   defp rows(snapshot, plan, view), do: Aggregate.run(snapshot, plan, view)
+
+  defp segments([]), do: []
+  defp segments([%{segments: segments}]), do: segments
+
+  defp chart(%{segments: segments} = chart, plan) do
+    chart
+    |> Map.delete(:segments)
+    |> Map.put(if(plan.segments?, do: :segments, else: :points), line(segments, plan))
+  end
+
+  defp line(segments, plan) do
+    segments =
+      if plan.order == :desc,
+        do: Enum.reduce(segments, [], &[Enum.reverse(&1) | &2]),
+        else: segments
+
+    if plan.segments?, do: segments, else: Enum.concat(segments)
+  end
+
+  defp points_of(%{segments: segments}), do: segments |> Enum.map(&length/1) |> Enum.sum()
+  defp points_of(%{points: points}), do: length(points)
 
   defp few_rows(snapshot, plan, view) do
     plan = Plan.after_floor(plan, snapshot.floor)
